@@ -58,6 +58,8 @@ An example that uses most of it: [examples/cities.bx](examples/cities.bx), and t
 - [Production](#production)
 - [Edited and out-of-order migrations](#edited-and-out-of-order-migrations)
 - [Making files: create and fix](#making-files-create-and-fix)
+- [The schema dump: squashing](#the-schema-dump-squashing)
+- [Seeders](#seeders)
 - [The command line](#the-command-line)
 - [Failures](#failures)
 - [The migrations table](#the-migrations-table)
@@ -109,6 +111,7 @@ Inside a file, **directives** are comment lines starting with `-- migrate:` (in 
 | `-- migrate: no transaction` | Run it [outside a transaction](#transactions), anywhere in the file. |
 | `-- migrate: begin` ... `-- migrate: end` | One statement that contains `;` the splitter can't see through, like a MySQL procedure. (A trigger's `BEGIN ... END` body needs none: it's kept whole.) |
 | `-- migrate: allow <rules>` | Silence [the check](#the-check)'s rules, by name, for this file: `-- migrate: allow drop-column, rename`, or `allow all`. |
+| `-- migrate: envsub on` ... `off` | Between them, `${NAME}` is the environment variable `NAME`: see [environment variables](#environment-variables-in-sql). |
 
 Anything before `-- migrate: up` other than comments is a mistake, and so is an unknown directive or rule: each says its file and line.
 
@@ -140,7 +143,32 @@ end;
 drop procedure city_count;
 ```
 
-**goose's files work as they are**: `-- +goose Up`, `-- +goose Down`, `-- +goose StatementBegin`, `-- +goose StatementEnd` and `-- +goose NO TRANSACTION` read the same as ours.
+**goose's files work as they are**: `-- +goose Up`, `-- +goose Down`, `-- +goose StatementBegin`, `-- +goose StatementEnd`, `-- +goose NO TRANSACTION` and `-- +goose ENVSUB ON` / `OFF` read the same as ours.
+
+### Environment variables in SQL
+
+Between `-- migrate: envsub on` and `-- migrate: envsub off` (or the end of the file), `${NAME}` is replaced by the environment variable `NAME` when the migration runs, for what the deploy decides: a schema, a role, a tablespace.
+
+```sql
+-- migrate: up
+-- migrate: envsub on
+create role ${APP_ROLE} login;
+grant select on all tables in schema ${APP_SCHEMA:-public} to ${APP_ROLE};
+-- migrate: envsub off
+
+-- migrate: down
+drop role ${APP_ROLE};
+```
+
+| Written | Gives |
+|---|---|
+| `${NAME}` | The variable. **Unset is a failure** (`Invalid`, naming it) before anything runs, never an empty string: a migration doesn't run with a hole in it. |
+| `${NAME:-word}` | The word when `NAME` is unset or empty. |
+| `${NAME-word}` | The word when `NAME` is unset. |
+
+- A `${` outside an envsub section stays as written, and so does each migration's checksum: changing a variable isn't editing the file.
+- They're replaced inside each statement after the file is split, so a value can't add a statement. A value is still SQL, as written: for names and settings chosen by whoever deploys, **never for values from users**.
+- `status`, `lint` and `up_statements()` show them as written; `pretend()` shows the values.
 
 In a string, a backslash keeps the next character inside (MySQL's strings, and PostgreSQL's `E'...'`). A PostgreSQL string that ends with a backslash (`'C:\'`) reads as unfinished: write it `E'C:\\'`.
 
@@ -247,6 +275,8 @@ let m = migrate.new(db, migrate.files("migrations"))?
 | `.force()` | Lets those commands run in production. | off |
 | `.allow_out_of_order()` | Applies migrations older than the newest applied one (goose's `-allow-missing`). | off |
 | `.allow_changed()` | Goes on when an applied migration's file was edited since. | off |
+| `.with_schema(path)` | A [schema dump](#the-schema-dump-squashing) to start an empty database from. | none (`migrate.cli`: `schema.sql` in the folder) |
+| `.without_recording()` | Runs without reading or writing the record (goose's `-no-versioning`): `up` applies every migration, `down` undoes the last, and nothing remembers it. For SQL meant to run again, like seed data on a test database; only `up`, `up-by-one`, `up-to`, `down`, `down-to` and `redo`. | off |
 
 ## Status and version
 
@@ -383,6 +413,84 @@ A new file holds the two sections, empty:
 
 **Times or numbers?** Numbers can't collide in order (0004 always runs after 0003), but two branches can both take 0004. Times never collide, but a branch merged late runs out of order. goose's answer works here too: name them by time while working (`create`), and run `fix` before merging, so the versions that reach production are 0001, 0002... in the order they were merged. Never renumber a migration that already ran somewhere.
 
+## The schema dump: squashing
+
+After a few years a project has hundreds of migrations, and every new database (each test run, each new developer) replays them all. Laravel's `schema:dump` answers that, and so does this:
+
+```sh
+binx run db.bx dump --prune
+```
+
+writes `migrations/schema.sql`, the database's whole schema with the record of the migrations that made it, then removes those migration files. From then on, a new database loads `schema.sql` first and runs only the migrations that came after; a database that has the migrations already doesn't notice.
+
+| Call | Does |
+|---|---|
+| `m.dump() -> String!` | The schema as a file's text. |
+| `m.dump_to(path) -> Int!` | Writes it, and gives how many applied migrations it holds. |
+| `m.with_schema(path)` | Starts from that file whenever the record is empty: a new database, or after `fresh`. A path that doesn't exist is no dump. `migrate.cli` always uses `schema.sql` in the folder. |
+| `migrate.prune(dir, migrations, path) -> List[String]!` | Removes the files of the migrations the dump holds, and gives their paths. |
+
+The file is itself a migration file, so it's plain SQL you can read and review in a pull request:
+
+```sql
+-- The schema of this PostgreSQL database, made by migrate's dump on
+-- 2026-12-20T15:37:57Z. ...
+--
+-- applied: 1 1 3f2a9c... 2026-12-01T14:03:11Z create_cities
+-- applied: 2 1 81bb07... 2026-12-01T14:03:11Z add_population
+
+-- migrate: up
+
+create table cities (id bigint generated always as identity (...) not null, name text not null, population integer);
+
+alter table only cities add constraint cities_pkey PRIMARY KEY (id);
+```
+
+- **Read from the database itself**, not with `pg_dump` or `mysqldump`: nothing to install, and the same on every machine. Owners and privileges are left out (as `pg_dump --no-owner --no-acl` does), and so are the rows of every table but the record.
+- **PostgreSQL:** extensions (`create extension if not exists`), enums, domains, composite types, sequences, functions and procedures, tables (identity, generated, collations, unlogged, partitioned and their partitions), views and materialized views (without their rows, as `pg_dump --schema-only`), defaults, constraints, indexes, sequence ownership, triggers, row level security and its policies, extended statistics, and comments on all of these. Each object comes after the ones it's built on, read from PostgreSQL's own dependencies. Function bodies aren't checked while loading (`check_function_bodies`), as `pg_dump` does.
+- **MySQL and MariaDB:** tables (with their foreign keys, off while loading), sequences (MariaDB), functions, procedures, views (each after the views it reads), triggers and events, as the server writes them (`SHOW CREATE`), without `DEFINER` and without each table's next `AUTO_INCREMENT`.
+- **SQLite:** every table, index, view, trigger and virtual table, as written, in creation order.
+- **What it can't write yet is a failure that names it**, never a file that silently misses it: on PostgreSQL, inherited tables (other than partitions), rules, range types, aggregates, operators, collations and text search configurations, and a cycle of objects each built on the other (which `pg_dump` breaks with a placeholder view).
+- **Loading** happens in one transaction where the database can undo schema changes (PostgreSQL, SQLite): a dump that fails halfway leaves nothing, record included, and says which statement failed. The record comes back with its batches and the times each migration was applied.
+- In `status`, a migration the dump holds whose file was pruned is `squashed`; rolling it back says it's in the dump. `fresh` drops everything and starts over from the dump.
+- Tested by the servers' own tools: the tests make a schema with everything above through migrations, dump it, load it into an empty schema, and `pg_dump` and `mysqldump` must find the two the same.
+
+## Seeders
+
+Data a database starts with (the cities of a development database, the accounts a test needs), written in BinX, like Laravel's seeders:
+
+```
+import migrate
+
+fn cities(db: migrate.Db) -> ! {
+  db.exec("insert into cities (name, population) values ($1, $2)", ["Montréal", "1762949"])
+  db.exec("insert into cities (name, population) values ($1, $2)", ["Québec", "549459"])
+}
+
+fn main() -> ! {
+  let db = migrate.connect(env.get("DATABASE_URL") ?? "")
+  migrate.cli_with_seeders(db, "migrations", [migrate.seeder("cities", cities)], os.args())
+}
+```
+
+```sh
+binx run db.bx seed            # every seeder, in order
+binx run db.bx seed cities     # one
+binx run db.bx fresh --seed    # start over, then seed (also up --seed, refresh --seed)
+```
+
+| Call | Does |
+|---|---|
+| `migrate.seeder(name, run)` | A seeder: a name and a `fn(migrate.Db) -> !`. |
+| `migrate.seed(db, seeders) -> !` | Runs them in order. |
+| `migrate.seed_one(db, seeders, name) -> !` | Runs the one named so (`NotFound`, listing the names, when none is). |
+| `migrate.cli_with_seeders(db, dir, seeders, args) -> !` | `migrate.cli` with `seed` and `--seed`. |
+
+- **Each seeder runs in a transaction of its own:** one that fails leaves nothing behind (`migrate: seeder cities failed: ...`), and the ones before it stay.
+- **In production**, `seed` needs `--force`, as Laravel's `db:seed` does.
+- `--seed` with any other command than up, migrate, fresh or refresh is refused before anything runs; with `--pretend`, nothing is seeded.
+- SQL that should run again and again can also be migrations run [without the record](#settings) (`--no-versioning`).
+
 ## The command line
 
 `migrate.cli(db, dir, args) -> !` is a whole migration command, so a project's own is four lines ([examples/db.bx](examples/db.bx)):
@@ -426,6 +534,8 @@ Or build it once (`binx build db.bx -o migrate`) and ship it with the program, t
 | `validate` | Reads every file and says what's wrong, without the database. |
 | `create <name> [--sequential, -s]` | A new file, named by the time (or numbered). |
 | `fix` | Renumbers the migrations named by a time. |
+| `dump [--prune]` | Writes the [schema dump](#the-schema-dump-squashing) to `schema.sql` in the folder; `--prune` then removes the files it holds. |
+| `seed [name]` | Runs the [seeders](#seeders) (with `migrate.cli_with_seeders`). |
 | `help` | The commands and options. |
 
 | Option | Does |
@@ -436,6 +546,8 @@ Or build it once (`binx build db.bx -o migrate`) and ship it with the program, t
 | `--allow-changed` | Goes on when an applied migration's file was edited. |
 | `--strict` | Refuses migrations the check warns about. |
 | `--quiet` | Prints nothing but failures. |
+| `--no-versioning` | Runs without reading or writing the record (`without_recording()`). |
+| `--seed` | Runs the seeders after up, migrate, fresh or refresh. |
 | `--table <name>` | The migrations table. |
 | `--lock-wait <ms>` | How long to wait for another server's migrations. |
 | `--lock-timeout <ms>` | How long a schema change may wait for a table's lock. |
@@ -520,10 +632,10 @@ On SQLite the check's rules about locking busy tables don't apply (one writer at
 | A command line in one call, for the project's own | ✅ (`goose` binary) | ✅ (`artisan`) | ✅ (`migrate.cli`) |
 | Reads goose's files | ✅ | ❌ | ✅ |
 | SQLite | ✅ | ✅ | ✅ |
-| Environment variables in SQL (`ENVSUB`) | ✅ | ❌ | not yet |
-| Running without recording (`-no-versioning`) | ✅ | ❌ | not yet |
-| Schema dump and squash (`schema:dump`) | ❌ | ✅ | not yet |
-| Seeders | ❌ | ✅ | not here: a migration in BinX, or a program of its own |
+| Environment variables in SQL (`ENVSUB`) | ✅ | ❌ | ✅, and unset is a failure |
+| Running without recording (`-no-versioning`) | ✅ | ❌ | ✅ |
+| Schema dump and squash (`schema:dump --prune`) | ❌ | ✅ (with `pg_dump`/`mysqldump` installed) | ✅, from the database's own catalogs |
+| Seeders (`db:seed`, `--seed`) | ❌ | ✅ | ✅ |
 
 ## Tests
 

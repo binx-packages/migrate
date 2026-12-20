@@ -2,6 +2,7 @@
 // each test in a schema (PostgreSQL) or database (MySQL) of its own.
 // Run with ./test.sh, which starts both in Docker.
 
+import fs
 import migrate
 import mysql
 import postgres
@@ -741,6 +742,175 @@ fn test_status_of_nothing() -> ! {
     let table = migrate.status_table(on(db).status())
     assert(table.contains("\n-                     -      pending       1_create_cities"), table)
 
+    db.close()
+  }
+}
+
+// ------------------------------------------------------------ the schema dump
+
+// Everything the dump writes, on each server.
+fn rich(db: migrate.Db) -> List[migrate.Migration]! {
+  let up = either(db, """
+    create type mood as enum ('happy', 'it''s fine');
+    create domain positive as int not null default 1 check (value > 0);
+    create type pair as (a int, b text collate "C");
+    create sequence tickets as int increment by 5 start with 100 cycle;
+    create function twice(n int) returns int language sql immutable as $$ select n * 2 $$;
+    create table cities (
+      id bigint generated always as identity (start with 10 increment by 2) primary key,
+      name public.citext not null unique,
+      population positive,
+      doubled numeric(12, 2) generated always as (population * 2) stored,
+      m mood default 'happy',
+      note text collate "C" default twice(2)::text,
+      code int default nextval('tickets')
+    );
+    create table mayors (id serial primary key, city bigint references cities (id) on delete cascade, name varchar(80) check (length(name) > 1), constraint one_each unique (city, name) deferrable initially deferred);
+    create table friends (a bigint, b bigint, exclude using btree (a with =));
+    create index mayors_by_name on mayors (lower(name)) where name is not null;
+    create view big as select name from cities where population > 1000000;
+    create view bigger with (security_barrier = true) as select * from big;
+    create materialized view totals as select count(*) as n from cities;
+    create function tidy() returns trigger language plpgsql as $$ begin new.name := trim(new.name); return new; end $$;
+    create trigger tidy_name before insert on mayors for each row execute function tidy();
+    create procedure nothing() language sql as $$ select 1 $$;
+    create table events (at date not null, what text default 'visit') partition by range (at);
+    create table events_2026 partition of events for values from ('2026-01-01') to ('2027-01-01');
+    create index on events (at);
+    alter table events add constraint events_what check (what <> '');
+    create unlogged table scratch (x int);
+    alter sequence tickets owned by mayors.id;
+    alter table cities enable row level security;
+    alter table cities force row level security;
+    create policy own on cities as restrictive for update to public using (population > 0) with check (population > 1);
+    create statistics city_stats on name, population from cities;
+    comment on table cities is 'Quebec''s cities';
+    comment on column cities.name is 'its name';
+    comment on view big is 'the big ones';
+    comment on type mood is 'how it feels';
+    comment on domain positive is 'above 0';
+    comment on function twice(int) is 'two times';
+    comment on constraint one_each on mayors is 'one of each';
+    comment on constraint positive_check on domain positive is 'checked';
+    comment on trigger tidy_name on mayors is 'trims';
+    comment on policy own on cities is 'theirs';
+    comment on index mayors_by_name is 'by name';
+    """, """
+    create table cities (id int auto_increment primary key, name varchar(80) not null unique, population int default 0 check (population >= 0), doubled bigint as (population * 2) stored, region int, about text, fulltext key by_about (about)) comment 'Quebec''s cities';
+    create table regions (id int primary key, capital int, foreign key (capital) references cities (id));
+    alter table cities add foreign key (region) references regions (id);
+    insert into cities (name) values ('Montréal');
+    create function twice(n int) returns int deterministic return n * 2;
+    create view z_big as select name from cities where population > 1000000;
+    create view a_bigger as select * from z_big;
+    create view m_says as select ' `n_echo`' as said;
+    create view n_echo as select * from m_says;
+    create event tidy on schedule every 1 day starts '2030-01-01 00:00:00' do delete from regions where id < 0;
+    """
+  )
+  // MariaDB has sequences; MySQL doesn't.
+  let sequence = if either(db, "", db.value("select version()", [])).contains("MariaDB") { "create sequence tickets start with 100 increment by 5;" } else { "" }
+  let blocks = either(db, "", """
+    -- migrate: begin
+    create procedure nothing() begin select 1; select 2; end
+    -- migrate: end
+    -- migrate: begin
+    create trigger tidy before insert on regions for each row begin set new.id = abs(new.id); end
+    -- migrate: end
+    """)
+
+  [
+    migrate.inline(1, "everything", "-- migrate: up\n{up}\n{sequence}\n{blocks}\n-- migrate: down\nselect 1;\n")?,
+    migrate.inline(2, "nothing_more", "-- migrate: up\nselect 1;\n")?,
+  ]
+}
+
+fn test_dump_and_load() -> ! {
+  let pg = postgres.connect(PG)
+  pg.run("create extension if not exists citext schema public")
+  pg.close()
+
+  let a = dbs("t_dump_a")
+  let b = dbs("t_dump_b")
+
+  for i in 0..a.len() {
+    let one = a[i]
+    let two = b[i]
+    let m = migrate.new(one, rich(one))?.quiet().force()
+    m.up()
+
+    let text = m.dump()
+    assert(text.contains("-- applied: 1 1 "), text)
+    assert(text.contains("-- applied: 2 1 "), text)
+    fs.make_dir(".test-dbs") catch ignored {}
+    fs.write(".test-dbs/{one.dialect().name()}.sql", text)
+
+    let loaded = migrate.new(two, rich(two))?.quiet().with_schema(".test-dbs/{one.dialect().name()}.sql")
+    assert_eq(loaded.up().len(), 0)
+    assert_eq(states(loaded), "1:applied:1 2:applied:1")
+    assert_eq(after_header(loaded.dump()), after_header(text))
+
+    // Applied at the same moment, to the microsecond on MySQL.
+    let at = "select applied_at from binx_migrations where version = 1"
+    assert_eq(two.value(at, []), one.value(at, []))
+
+    one.close()
+    two.close()
+  }
+}
+
+fn after_header(text: String) -> String {
+  match text.find("\n-- applied:") {
+    some(at) -> text.slice(at, text.len())
+    none -> text
+  }
+}
+
+fn test_what_the_dump_cant_write_yet() -> ! {
+  for db in dbs("t_dump_no") {
+    match db.dialect() {
+      PostgreSQL -> {
+        db.run("create table a (n int); create table b (n int); create rule no_delete as on delete to a do instead nothing")
+        db.run("create table c () inherits (a); create type span as range (subtype = int)")
+        let e = err_of_dump(migrate.new(db, [])?.dump())
+        assert_eq(kind(e), "Invalid")
+        assert_eq(e.message, "migrate: the dump can't write these yet: inherited table c, range type span, rule no_delete on a (they'd be missing from it)")
+
+        // A view built on a function that gives the view's own rows.
+        db.run("drop rule no_delete on a; drop table c; drop type span")
+        db.run("create view v as select 1 as n; create function f() returns setof v language sql as $$ select 1 $$; create or replace view v as select n from f()")
+        assert_eq(err_of_dump(migrate.new(db, [])?.dump()).message, "migrate: the dump can't order these, each built on the other: f, v (pg_dump breaks such a cycle with a placeholder; the dump can't yet)")
+      }
+      MySQL -> {
+        // Nothing is out of reach on MySQL; a dump of nothing is the header.
+        let text = migrate.new(db, [])?.dump()
+        assert(text.ends_with("set foreign_key_checks = 0;\n\nset foreign_key_checks = 1;\n"), text)
+      }
+      SQLite -> panic("db_test.bx runs on PostgreSQL and MySQL")
+    }
+    db.close()
+  }
+}
+
+fn err_of_dump(r: String!) -> Error {
+  match r {
+    ok(_) -> panic("expected a failure")
+    err(e) -> e
+  }
+}
+
+fn cell(c: String?) -> String {
+  match c {
+    some(s) -> s
+    none -> "NULL"
+  }
+}
+
+fn test_rows_give_every_column_in_order() -> ! {
+  for db in dbs("t_rows") {
+    // Two columns of the same name: each keeps its own value.
+    let row = db.rows("select 1 as n, null as n, 'Laval' as n", [])? [0]
+    assert_eq("{cell(row[0])} {cell(row[1])} {cell(row[2])}", "1 NULL Laval")
     db.close()
   }
 }

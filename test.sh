@@ -54,6 +54,23 @@ done
 export PG_VERSION=$pg_version DB_IMAGE=$image
 binx test --coverage --min 100 "$@"
 
+# The schema dump, checked by the servers' own tools: what a dump loaded
+# into t_dump_b (by test_dump_and_load) is what the migrations made in
+# t_dump_a. Session settings (the client's character set, the time zone a
+# routine was made in) are the only lines left out.
+if [ "$#" -eq 0 ]; then
+  for n in a b; do
+    docker exec "$pg" pg_dump -U postgres -d shop -s -n "t_dump_$n" --no-owner --no-acl \
+      | grep -v '^--' | grep -v 'restrict' | perl -pe "s/\\bt_dump_$n\\b/SCHEMA/g" > ".test-dbs/pg_dump_$n.sql"
+    docker exec "$my" sh -c 'command -v mysqldump >/dev/null && c=mysqldump || c=mariadb-dump; $c -uroot -psecret --no-data --routines --triggers --events --skip-dump-date '"t_dump_$n"' 2>/dev/null' \
+      | grep -v '^--' | grep -v 'SET character_set_\|SET collation_\|SET time_zone\|SET sql_mode\|SET @saved_\|SET @@\|^/\*!40' \
+      | perl -pe 's/ AUTO_INCREMENT=\d+//; s/DEFINER=\S+ //g; s/STARTS .\d{4}-[^ ]+ [^ ]+. //' > ".test-dbs/mysqldump_$n.sql"
+  done
+  diff .test-dbs/pg_dump_a.sql .test-dbs/pg_dump_b.sql
+  diff .test-dbs/mysqldump_a.sql .test-dbs/mysqldump_b.sql
+  echo "schema dump: pg_dump and mysqldump find the loaded copy the same as the original"
+fi
+
 # The examples run too, against both servers: the tour, then the command
 # a project keeps beside its migrations.
 if [ "$#" -eq 0 ]; then

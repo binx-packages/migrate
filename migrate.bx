@@ -148,17 +148,37 @@ enum Dialect {
   // The applied migrations, oldest version first, with the time as ISO
   // text in UTC.
   fn applied(self, table: String) -> String {
+    self.applied_to(table, false)
+  }
+
+  // The same, with the times to the microsecond, for a schema dump.
+  fn applied_exact(self, table: String) -> String {
+    self.applied_to(table, true)
+  }
+
+  fn applied_to(self, table: String, exact: Bool) -> String {
     let t = self.quote(table)
 
     match self {
-      PostgreSQL -> "select version, name, batch, checksum, to_char(applied_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as applied_at from {t} order by version"
-      MySQL -> "select version, name, batch, checksum, date_format(applied_at, '%Y-%m-%dT%H:%i:%sZ') as applied_at from {t} order by version"
+      PostgreSQL -> "select version, name, batch, checksum, to_char(applied_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS{if exact { ".US" } else { "" }}\"Z\"') as applied_at from {t} order by version"
+      MySQL -> "select version, name, batch, checksum, date_format(applied_at, '%Y-%m-%dT%H:%i:%s{if exact { ".%f" } else { "" }}Z') as applied_at from {t} order by version"
       SQLite -> "select version, name, batch, checksum, applied_at from {t} order by version"
     }
   }
 
   fn record(self, table: String) -> String {
     "insert into {self.quote(table)} (version, name, batch, checksum) values ({self.param(1)}, {self.param(2)}, {self.param(3)}, {self.param(4)})"
+  }
+
+  // A record row from a schema dump, with the time it was applied (MySQL's
+  // datetime takes it without the T and the Z), or now when it has none.
+  fn restore(self, table: String) -> String {
+    let at = match self {
+      MySQL -> "coalesce(replace(replace({self.param(5)}, 'T', ' '), 'Z', ''), current_timestamp(6))"
+      PostgreSQL -> "coalesce(cast({self.param(5)} as timestamptz), now())"
+      SQLite -> "coalesce({self.param(5)}, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))"
+    }
+    "insert into {self.quote(table)} (version, name, batch, checksum, applied_at) values ({self.param(1)}, {self.param(2)}, {self.param(3)}, {self.param(4)}, {at})"
   }
 
   fn forget(self, table: String) -> String {
@@ -327,11 +347,15 @@ enum Db {
     var out: List[List[String?]] = []
 
     match self {
+      // By position, not by name: two columns can share a name
+      // (`select a.id, b.id`, or `x::text, y::text`, both named after the
+      // cast on PostgreSQL), and a lookup by name would give the first
+      // twice.
       Postgres(c) -> {
         for row in c.query(sql, values) {
           var cells: List[String?] = []
-          for name in row.columns_of() {
-            cells.push(row.string(name))
+          for i in 0..row.columns_of().len() {
+            cells.push(row.text_at(i))
           }
           out.push(cells)
         }
@@ -339,8 +363,11 @@ enum Db {
       Mysql(c) -> {
         for row in c.query(sql, values) {
           var cells: List[String?] = []
-          for name in row.columns_of() {
-            cells.push(row.string(name))
+          for i in 0..row.columns_of().len() {
+            cells.push(match row.values[i] {
+              none -> none
+              some(v) -> v.to_string() ?? v.hex()
+            })
           }
           out.push(cells)
         }
@@ -348,8 +375,14 @@ enum Db {
       Sqlite(c) -> {
         for row in c.query(sql, values) {
           var cells: List[String?] = []
-          for name in row.columns_of() {
-            cells.push(row.string(name))
+          for v in row.values {
+            cells.push(match v {
+              Null -> none
+              Integer(n) -> "{n}"
+              Real(x) -> "{x}"
+              Text(t) -> t
+              Blob(b) -> b.to_string() ?? b.hex()
+            })
           }
           out.push(cells)
         }
@@ -522,7 +555,7 @@ fn files(dir: String) -> List[Migration]! {
   var found: List[Migration] = []
 
   for file in fs.list(dir) {
-    if not file.ends_with(".sql") or file.starts_with(".") {
+    if not file.ends_with(".sql") or file.starts_with(".") or file == "schema.sql" {
       continue
     }
 
@@ -1498,6 +1531,7 @@ type Migrator {
   lock_timeout: Int
   env_name: String
   unrecorded: Bool
+  schema: String
 
   // --------------------------------------------------------- settings
 
@@ -1563,6 +1597,18 @@ type Migrator {
   fn without_recording(self) -> Migrator {
     var m = self
     m.unrecorded = true
+    m
+  }
+
+  /*
+    A schema dump (see `dump_to`) to start from: when the record is empty
+    (a new database, or after `fresh`), the dump is loaded first, in one
+    transaction where the database allows, and then the migrations that
+    came after it run. A path that doesn't exist is no dump.
+  */
+  fn with_schema(self, path: String) -> Migrator {
+    var m = self
+    m.schema = path
     m
   }
 
@@ -1688,9 +1734,11 @@ type Migrator {
       }
     }
 
+    let squashed = if self.has_schema() { dumped_record(fs.read(self.schema)) } else { [] }
     for a in applied {
       if not has_migration(self.migrations, a.version) {
-        out.push(Status(a.version, a.name, "{a.version}_{a.name}", "gone", a.batch, a.applied_at))
+        let state = if in_record(squashed, a.version) { "squashed" } else { "gone" }
+        out.push(Status(a.version, a.name, "{a.version}_{a.name}", state, a.batch, a.applied_at))
       }
     }
 
@@ -1714,6 +1762,143 @@ type Migrator {
     }
 
     lint(pending, self.db.dialect())
+  }
+
+  // --------------------------------------------------------- the schema dump
+
+  /*
+    The schema as a file's text (see "the schema dump" below): what
+    `dump_to` writes. Read in one transaction (on PostgreSQL, one snapshot)
+    so a migration running meanwhile isn't half in it.
+  */
+  fn dump(self) -> String! {
+    let session = self.db.pin()
+    let db = session.db
+    let text = self.dumped(db) catch e {
+      session.unpin()
+      return e
+    }
+    session.unpin()
+    text
+  }
+
+  // Writes the dump to `path` (a migration folder's schema.sql, say), and
+  // says how many applied migrations it holds.
+  fn dump_to(self, path: String) -> Int! {
+    let text = self.dump()
+    fs.write(path, text)
+    dumped_record(text).len()
+  }
+
+  private fn dumped(self, db: Db) -> String! {
+    let d = db.dialect()
+    let begin = match d {
+      PostgreSQL -> "begin isolation level repeatable read read only"
+      MySQL -> "start transaction read only"
+      SQLite -> "begin"
+    }
+    db.run(begin)
+
+    let applied = self.read_exact(db) catch e {
+      db.run("rollback") catch ignored {}
+      return e
+    }
+    let statements = schema_statements(db, self.table) catch e {
+      db.run("rollback") catch ignored {}
+      return e
+    }
+    db.run("commit")
+
+    var lines = [
+      "-- The schema of this {d.name()} database, made by migrate's dump on",
+      "-- {time.now().utc().iso()}. A new database loads it, then runs only the",
+      "-- migrations that came after (with_schema; migrate.cli uses schema.sql",
+      "-- in the migrations' folder).",
+      "--",
+    ]
+    for a in applied {
+      lines.push(applied_line(a))
+    }
+    lines.push("")
+    lines.push("-- migrate: up")
+    lines.push("")
+
+    for statement in statements {
+      let one = without_final_semicolon(statement.trim())
+      if one.contains(";") or one.lower().contains("trigger") {
+        lines.push("-- migrate: begin")
+        lines.push(one)
+        lines.push("-- migrate: end")
+      } else {
+        lines.push("{one};")
+      }
+      lines.push("")
+    }
+
+    lines.join("\n")
+  }
+
+  // The record to start from: the dump's, loaded (or shown, when
+  // pretending) when the record is empty and there is a dump.
+  private fn from_schema(self, db: Db) -> List[Applied]! {
+    let text = fs.read(self.schema)
+    let m = read_text(0, "schema", text, self.schema)
+    let record = dumped_record(text)
+    let statements = m.up_statements()
+
+    if self.pretending {
+      if not self.silent {
+        print("-- load {self.schema} ({record.len()} migrations)\n{statements.join(";\n")};")
+      }
+      return record
+    }
+
+    let d = db.dialect()
+    let lite = match d {
+      SQLite -> true
+      _ -> false
+    }
+    let transactional = d.transactional_ddl()
+    if transactional {
+      db.run(if lite { "savepoint binx_schema" } else { "begin" })
+    }
+
+    self.load(db, statements, record) catch e {
+      if transactional {
+        db.run(if lite { "rollback to binx_schema; release binx_schema" } else { "rollback" }) catch ignored {}
+      }
+      return e
+    }
+
+    if transactional {
+      db.run(if lite { "release binx_schema" } else { "commit" })
+    }
+    if not self.silent {
+      print("migrate: loaded {self.schema} ({record.len()} migrations)")
+    }
+    self.read_applied(db)
+  }
+
+  private fn load(self, db: Db, statements: List[String], record: List[Applied]) -> ! {
+    let d = db.dialect()
+
+    for i in 0..statements.len() {
+      db.run(statements[i]) catch e {
+        var out = e
+        out.message = "migrate: {self.schema} failed at statement {i + 1} of {statements.len()}: {e.message}"
+        out.fields["schema"] = self.schema
+        return out
+      }
+    }
+
+    for a in record {
+      db.exec(d.restore(self.table), ["{a.version}", a.name, "{a.batch}", a.checksum, if a.applied_at == "" { none } else { a.applied_at }])
+    }
+  }
+
+  // Whether there is a dump to start from.
+  private fn has_schema(self) -> Bool {
+    self.schema != "" and fs.exists(self.schema)
   }
 
   // --------------------------------------------------------- running
@@ -1771,7 +1956,11 @@ type Migrator {
   // everything (to go down).
   private fn known(self, db: Db, command: String) -> List[Applied]! {
     if not self.unrecorded {
-      return if self.pretending { self.read_if_there(db)? } else { self.read_applied(db)? }
+      let applied = if self.pretending { self.read_if_there(db)? } else { self.read_applied(db)? }
+      if applied.len() == 0 and self.has_schema() {
+        return self.from_schema(db)
+      }
+      return applied
     }
 
     var out: List[Applied] = []
@@ -1837,6 +2026,9 @@ type Migrator {
           known = []
           if not self.pretending {
             db.run(db.dialect().create_table(self.table))
+          }
+          if self.has_schema() {
+            known = self.from_schema(db)
           }
         }
         _ -> {
@@ -1980,6 +2172,9 @@ type Migrator {
       }
     }
 
+    if self.has_schema() and in_record(dumped_record(fs.read(self.schema)), a.version) {
+      return NotFound("migrate: version {a.version} ({a.name}) is in the schema dump ({self.schema}), squashed, so it can't be rolled back: `fresh` starts over from the dump", {"version": "{a.version}"})
+    }
     NotFound("migrate: version {a.version} ({a.name}) is applied, but its migration is gone, so it can't be rolled back: put its file back", {"version": "{a.version}"})
   }
 
@@ -2113,10 +2308,21 @@ type Migrator {
     self.read_applied(db)
   }
 
+  private fn read_exact(self, db: Db) -> List[Applied]! {
+    if db.value(db.dialect().table_exists(), [self.table]) == "0" {
+      return []
+    }
+    self.rows_of(db, db.dialect().applied_exact(self.table))
+  }
+
   private fn read_applied(self, db: Db) -> List[Applied]! {
+    self.rows_of(db, db.dialect().applied(self.table))
+  }
+
+  private fn rows_of(self, db: Db, sql: String) -> List[Applied]! {
     var out: List[Applied] = []
 
-    for row in db.rows(db.dialect().applied(self.table), []) {
+    for row in db.rows(sql, []) {
       out.push(Applied((row[0] ?? "").to_int() ?? 0, row[1] ?? "", (row[2] ?? "").to_int() ?? 0, row[3] ?? "", row[4] ?? ""))
     }
 
@@ -2128,7 +2334,7 @@ type Migrator {
 // share a version.
 fn new(db: Db, migrations: List[Migration]) -> Migrator! {
   let env_name = env.get("APP_ENV") ?? env.get("BINX_ENV") ?? ""
-  Migrator(db, ordered(migrations), "binx_migrations", false, false, false, false, false, false, 600_000, 0, env_name, false)
+  Migrator(db, ordered(migrations), "binx_migrations", false, false, false, false, false, false, 600_000, 0, env_name, false, "")
 }
 
 // What pretend prints for one migration.
@@ -2291,6 +2497,646 @@ private fn sort_statuses(list: List[Status]) -> List[Status] {
   out
 }
 
+// ================================================================ the schema dump
+
+/*
+  The database's schema in one file, like Laravel's schema:dump: every
+  table, view, type, sequence, function, index, trigger and comment the
+  migrations made, plus the record of which migrations made them. A new
+  database (a test run, a developer's laptop) loads it in one go instead of
+  replaying years of migrations, and the files it covers can be removed
+  (`dump --prune`): squashing.
+
+  The file is a migration file (one up section) with the record in
+  comments at the top:
+
+    -- applied: 1 1 3f2a... 2026-12-20T15:33:10Z create_cities
+    -- migrate: up
+    create table cities (...);
+
+  It's read from the database's own catalogs, without pg_dump or
+  mysqldump. Owners and privileges are left out (like pg_dump --no-owner
+  --no-acl), and so are the rows of every table but the record. Something
+  the dump can't write yet is a failure that names it, never a file that
+  silently misses it.
+*/
+
+// One `-- applied:` line of a dump: version, batch, checksum, applied at
+// (- for none), name.
+private fn applied_line(a: Applied) -> String {
+  let sum = if a.checksum == "" { "-" } else { a.checksum }
+  let at = if a.applied_at == "" { "-" } else { a.applied_at }
+  "-- applied: {a.version} {a.batch} {sum} {at} {a.name}"
+}
+
+private fn in_record(record: List[Applied], version: Int) -> Bool {
+  match find_applied(record, version) {
+    some(_) -> true
+    none -> false
+  }
+}
+
+// The record kept in a dump's `-- applied:` lines.
+private fn dumped_record(text: String) -> List[Applied] {
+  var out: List[Applied] = []
+
+  for line in text.replace("\r\n", "\n").split("\n") {
+    if not line.starts_with("-- applied: ") {
+      continue
+    }
+    let words = line.slice(12, line.len()).split(" ")
+    if words.len() < 5 {
+      continue
+    }
+    var name_words: List[String] = []
+    for i in 4..words.len() {
+      name_words.push(words[i])
+    }
+    let sum = if words[2] == "-" { "" } else { words[2] }
+    let at = if words[3] == "-" { "" } else { words[3] }
+    out.push(Applied(words[0].to_int() ?? 0, name_words.join(" "), words[1].to_int() ?? 0, sum, at))
+  }
+
+  out
+}
+
+// The statements that rebuild the schema, in an order that works.
+private fn schema_statements(db: Db, table: String) -> List[String]! {
+  match db.dialect() {
+    PostgreSQL -> pg_schema(db, table)
+    MySQL -> my_schema(db, table)
+    SQLite -> lite_schema(db, table)
+  }
+}
+
+// ------------------------------------------------------------ PostgreSQL
+
+let PG_SCHEMA = "s as (select oid from pg_namespace where nspname = current_schema()), ext as (select objid from pg_depend where deptype = 'e')"
+
+/*
+  PostgreSQL in two parts. First what other things are built on (types,
+  sequences, functions, tables, views), sorted so each comes after what it
+  uses: the catalog's dependencies, and creation order between unrelated
+  things. Then what only needs those to exist (defaults, constraints,
+  foreign keys last, indexes, triggers, row security, comments), sorted by
+  kind and name. Function bodies aren't checked while loading
+  (check_function_bodies), as pg_dump does.
+*/
+private fn pg_schema(db: Db, table: String) -> List[String]! {
+  let missing = db.rows(PG_UNSUPPORTED, [])?
+  if missing.len() > 0 {
+    var what: List[String] = []
+    for row in missing {
+      what.push(row[0] ?? "")
+    }
+    return Invalid("migrate: the dump can't write these yet: {what.join(", ")} (they'd be missing from it)")
+  }
+
+  let prefix = db.value("select quote_ident(current_schema()) || '.'", [])?
+  var out = ["set local check_function_bodies = false"]
+
+  for row in db.rows(PG_EXTENSIONS, [])? {
+    out.push(row[0] ?? "")
+  }
+
+  // The objects, and what each uses.
+  var oids: List[Int] = []
+  var ddl: Map[Int, String] = {}
+  for row in db.rows(PG_OBJECTS, [table])? {
+    let oid = (row[0] ?? "").to_int() ?? 0
+    oids.push(oid)
+    ddl[oid] = without_prefix(row[1] ?? "", prefix)
+  }
+
+  var same: Map[Int, Int] = {}
+  for row in db.rows(PG_SAME, [])? {
+    same[(row[0] ?? "").to_int() ?? 0] = (row[1] ?? "").to_int() ?? 0
+  }
+
+  var uses: Map[Int, List[Int]] = {}
+  for row in db.rows(PG_USES, [])? {
+    let from = owner(same, (row[0] ?? "").to_int() ?? 0)
+    let to = owner(same, (row[1] ?? "").to_int() ?? 0)
+    if from != to and ddl.has(from) and ddl.has(to) {
+      var list = uses[from] ?? []
+      list.push(to)
+      uses[from] = list
+    }
+  }
+
+  let order = in_order(sorted_ints(oids), uses)
+  if order.len() < oids.len() {
+    var stuck: List[String] = []
+    for oid in oids {
+      if not has_int(order, oid) {
+        stuck.push(db.value("select coalesce((select relname from pg_class where oid = $1::text::oid), (select typname from pg_type where oid = $1::text::oid), (select proname from pg_proc where oid = $1::text::oid))::text", ["{oid}"])?)
+      }
+    }
+    return Invalid("migrate: the dump can't order these, each built on the other: {stuck.join(", ")} (pg_dump breaks such a cycle with a placeholder; the dump can't yet)")
+  }
+  for oid in order {
+    out.push(ddl[oid] ?? "")
+  }
+
+  for row in db.rows(PG_AFTER, [table])? {
+    out.push(without_prefix(row[0] ?? "", prefix))
+  }
+
+  out
+}
+
+// What an oid stands for among the objects: a table's row type is the
+// table, an array its element, a composite type's relation the type.
+// The object that owns `oid`: a table or view for its row type, the type
+// of an array's items. Never more than three steps: an array of a view's
+// rows goes to the row type, then to the view.
+private fn owner(same: Map[Int, Int], oid: Int) -> Int {
+  let one = same[oid] ?? oid
+  let two = same[one] ?? one
+  same[two] ?? two
+}
+
+// Each object after everything it uses; between those free to go, the
+// oldest first. What a cycle holds is left out (the caller says so).
+private fn in_order(oids: List[Int], uses: Map[Int, List[Int]]) -> List[Int] {
+  var placed: Map[Int, Bool] = {}
+  var out: List[Int] = []
+
+  while out.len() < oids.len() {
+    var next = -1
+    for oid in oids {
+      if placed.has(oid) {
+        continue
+      }
+      var ready = true
+      for dep in uses[oid] ?? [] {
+        if not placed.has(dep) {
+          ready = false
+          break
+        }
+      }
+      if ready {
+        next = oid
+        break
+      }
+    }
+    if next < 0 {
+      return out
+    }
+    placed[next] = true
+    out.push(next)
+  }
+
+  out
+}
+
+private fn has_int(list: List[Int], n: Int) -> Bool {
+  for x in list {
+    if x == n {
+      return true
+    }
+  }
+  false
+}
+
+private fn sorted_ints(list: List[Int]) -> List[Int] {
+  var out: List[Int] = []
+  for n in list {
+    var i = out.len()
+    out.push(n)
+    while i > 0 and out[i - 1] > n {
+      out[i] = out[i - 1]
+      i -= 1
+    }
+    out[i] = n
+  }
+  out
+}
+
+// pg_get_functiondef and pg_get_indexdef name the schema even when it's
+// the current one: without it, the dump loads into any schema.
+private fn without_prefix(sql: String, prefix: String) -> String {
+  sql
+    .replace("FUNCTION {prefix}", "FUNCTION ")
+    .replace("PROCEDURE {prefix}", "PROCEDURE ")
+    .replace(" ON ONLY {prefix}", " ON ")
+    .replace(" ON {prefix}", " ON ")
+    .replace("STATISTICS {prefix}", "STATISTICS ")
+    .trim()
+}
+
+let PG_UNSUPPORTED = """
+  with {PG_SCHEMA}
+  select kind || ' ' || name from (
+    select 'foreign table' as kind, c.relname::text as name, c.oid from pg_class c, s where c.relnamespace = s.oid and c.relkind = 'f'
+    union all
+    select 'inherited table', c.relname::text, c.oid from pg_inherits i join pg_class c on c.oid = i.inhrelid join pg_class p on p.oid = i.inhparent, s where c.relnamespace = s.oid and p.relkind = 'r'
+    union all
+    select 'rule', r.rulename || ' on ' || c.relname, r.oid from pg_rewrite r join pg_class c on c.oid = r.ev_class, s where c.relnamespace = s.oid and r.rulename <> '_RETURN'
+    union all
+    select 'range type', t.typname::text, t.oid from pg_type t, s where t.typnamespace = s.oid and t.typtype = 'r'
+    union all
+    select 'aggregate', p.proname::text, p.oid from pg_proc p, s where p.pronamespace = s.oid and p.prokind in ('a', 'w')
+    union all
+    select 'collation', co.collname::text, co.oid from pg_collation co, s where co.collnamespace = s.oid
+    union all
+    select 'operator', o.oprname::text, o.oid from pg_operator o, s where o.oprnamespace = s.oid
+    union all
+    select 'text search configuration', t.cfgname::text, t.oid from pg_ts_config t, s where t.cfgnamespace = s.oid
+  ) x where x.oid not in (select objid from ext)
+  order by 1
+  """
+
+let PG_EXTENSIONS = """
+  select 'create extension if not exists ' || quote_ident(e.extname)
+  from pg_extension e where e.extname <> 'plpgsql'
+  order by e.oid
+  """
+
+// The objects others are built on: (oid, statement).
+let PG_OBJECTS = """
+  with {PG_SCHEMA}
+  select t.oid::text, 'create type ' || quote_ident(t.typname) || ' as enum (' || coalesce((select string_agg(quote_literal(e.enumlabel), ', ' order by e.enumsortorder) from pg_enum e where e.enumtypid = t.oid), '') || ')'
+  from pg_type t, s where t.typnamespace = s.oid and t.typtype = 'e' and t.oid not in (select objid from ext)
+
+  union all
+  select t.oid::text, 'create domain ' || quote_ident(t.typname) || ' as ' || format_type(t.typbasetype, t.typtypmod)
+    || case when t.typcollation <> 0 and t.typcollation <> (select b.typcollation from pg_type b where b.oid = t.typbasetype) then ' collate ' || (select quote_ident(collname) from pg_collation where oid = t.typcollation) else '' end
+    || case when t.typnotnull then ' not null' else '' end
+  from pg_type t, s where t.typnamespace = s.oid and t.typtype = 'd' and t.oid not in (select objid from ext)
+
+  union all
+  select t.oid::text, 'create type ' || quote_ident(t.typname) || ' as (' || coalesce((
+      select string_agg(quote_ident(a.attname) || ' ' || format_type(a.atttypid, a.atttypmod)
+        || case when a.attcollation <> 0 and a.attcollation <> ty.typcollation then ' collate ' || quote_ident(co.collname) else '' end, ', ' order by a.attnum)
+      from pg_attribute a join pg_type ty on ty.oid = a.atttypid left join pg_collation co on co.oid = a.attcollation
+      where a.attrelid = t.typrelid and a.attnum > 0 and not a.attisdropped), '') || ')'
+  from pg_type t join pg_class c on c.oid = t.typrelid, s where t.typnamespace = s.oid and t.typtype = 'c' and c.relkind = 'c' and t.oid not in (select objid from ext)
+
+  union all
+  select c.oid::text, 'create sequence ' || quote_ident(c.relname) || ' as ' || format_type(q.seqtypid, null)
+    || ' increment by ' || q.seqincrement || ' minvalue ' || q.seqmin || ' maxvalue ' || q.seqmax || ' start with ' || q.seqstart || ' cache ' || q.seqcache
+    || case when q.seqcycle then ' cycle' else '' end
+  from pg_class c join pg_sequence q on q.seqrelid = c.oid, s
+  where c.relnamespace = s.oid and not exists (select 1 from pg_depend d where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.deptype in ('i', 'e'))
+
+  union all
+  select p.oid::text, pg_get_functiondef(p.oid)
+  from pg_proc p, s where p.pronamespace = s.oid and p.prokind in ('f', 'p') and p.oid not in (select objid from ext)
+
+  union all
+  select c.oid::text, 'create ' || case c.relpersistence when 'u' then 'unlogged ' else '' end || 'table ' || quote_ident(c.relname)
+    || case when c.relispartition then
+         ' partition of ' || (select i.inhparent::regclass::text from pg_inherits i where i.inhrelid = c.oid) || ' ' || pg_get_expr(c.relpartbound, c.oid)
+       else
+         ' (' || coalesce((
+           select string_agg(quote_ident(a.attname) || ' ' || format_type(a.atttypid, a.atttypmod)
+             || case when a.attcollation <> 0 and a.attcollation <> ty.typcollation then ' collate ' || quote_ident(co.collname) else '' end
+             || case a.attgenerated when 's' then ' generated always as (' || pg_get_expr(d.adbin, d.adrelid) || ') stored' when 'v' then ' generated always as (' || pg_get_expr(d.adbin, d.adrelid) || ') virtual' else '' end
+             || case when a.attidentity in ('a', 'd') then
+                  ' generated ' || case a.attidentity when 'a' then 'always' else 'by default' end || ' as identity (' || (
+                    select 'increment by ' || q.seqincrement || ' minvalue ' || q.seqmin || ' maxvalue ' || q.seqmax || ' start with ' || q.seqstart || ' cache ' || q.seqcache || case when q.seqcycle then ' cycle' else '' end
+                    from pg_depend dd join pg_sequence q on q.seqrelid = dd.objid
+                    where dd.refobjid = c.oid and dd.refobjsubid = a.attnum and dd.deptype = 'i' and dd.classid = 'pg_class'::regclass) || ')'
+                else '' end
+             || case when a.attnotnull then ' not null' else '' end, ', ' order by a.attnum)
+           from pg_attribute a join pg_type ty on ty.oid = a.atttypid
+           left join pg_collation co on co.oid = a.attcollation
+           left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+           where a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped), '') || ')'
+       end
+    || case when c.relkind = 'p' then ' partition by ' || pg_get_partkeydef(c.oid) else '' end
+  from pg_class c, s where c.relnamespace = s.oid and c.relkind in ('r', 'p') and c.relname <> $1 and c.oid not in (select objid from ext)
+
+  union all
+  select c.oid::text, 'create ' || case c.relkind when 'm' then 'materialized ' else '' end || 'view ' || quote_ident(c.relname)
+    || case when c.reloptions is not null then ' with (' || array_to_string(c.reloptions, ', ') || ')' else '' end
+    || ' as ' || rtrim(trim(pg_get_viewdef(c.oid)), ';')
+    || case c.relkind when 'm' then ' with no data' else '' end
+  from pg_class c, s where c.relnamespace = s.oid and c.relkind in ('v', 'm') and c.oid not in (select objid from ext)
+  """
+
+// Types that stand for another object: (type, what it stands for).
+let PG_SAME = """
+  with {PG_SCHEMA}
+  select t.oid::text, (case
+      when t.typcategory = 'A' and t.typelem <> 0 then t.typelem
+      when t.typrelid <> 0 and (select c.relkind from pg_class c where c.oid = t.typrelid) <> 'c' then t.typrelid
+      else t.oid end)::text
+  from pg_type t
+  union all
+  select c.oid::text, c.reltype::text from pg_class c, s where c.relnamespace = s.oid and c.relkind = 'c'
+  """
+
+// What uses what: a view through its rule, the rest directly.
+let PG_USES = """
+  select distinct (case when d.classid = 'pg_rewrite'::regclass then r.ev_class else d.objid end)::text, d.refobjid::text
+  from pg_depend d left join pg_rewrite r on d.classid = 'pg_rewrite'::regclass and r.oid = d.objid
+  where d.deptype in ('n', 'a')
+    and d.classid in ('pg_class'::regclass, 'pg_type'::regclass, 'pg_proc'::regclass, 'pg_rewrite'::regclass)
+    and d.refclassid in ('pg_class'::regclass, 'pg_type'::regclass, 'pg_proc'::regclass)
+  """
+
+// Everything that only needs the objects to exist, in a fixed order: kind,
+// then table, then name.
+let PG_AFTER = """
+  with {PG_SCHEMA}
+  select v from (
+    select 1 as k, c.relname::text as t, a.attnum::text as n,
+      'alter table only ' || quote_ident(c.relname) || ' alter column ' || quote_ident(a.attname) || ' set default ' || pg_get_expr(d.adbin, d.adrelid) as v
+    from pg_attrdef d join pg_attribute a on a.attrelid = d.adrelid and a.attnum = d.adnum join pg_class c on c.oid = d.adrelid, s
+    where c.relnamespace = s.oid and a.attgenerated = '' and c.relkind in ('r', 'p') and c.relname <> $1 and c.oid not in (select objid from ext)
+
+    union all
+    select 2, t.typname::text, '', 'alter domain ' || quote_ident(t.typname) || ' set default ' || t.typdefault
+    from pg_type t, s where t.typnamespace = s.oid and t.typtype = 'd' and t.typdefault is not null and t.oid not in (select objid from ext)
+
+    union all
+    select 3, t.typname::text, o.conname::text, 'alter domain ' || quote_ident(t.typname) || ' add constraint ' || quote_ident(o.conname) || ' ' || pg_get_constraintdef(o.oid)
+    from pg_constraint o join pg_type t on t.oid = o.contypid, s where t.typnamespace = s.oid and o.contype = 'c' and t.oid not in (select objid from ext)
+
+    union all
+    select 4 + case o.contype when 'f' then 2 else 0 end, c.relname::text, (case o.contype when 'p' then 1 when 'u' then 2 when 'x' then 3 else 4 end)::text || o.conname,
+      'alter table ' || case c.relkind when 'p' then '' else 'only ' end || quote_ident(c.relname) || ' add constraint ' || quote_ident(o.conname) || ' ' || pg_get_constraintdef(o.oid)
+    from pg_constraint o join pg_class c on c.oid = o.conrelid, s
+    where c.relnamespace = s.oid and o.contype in ('p', 'u', 'x', 'c', 'f') and o.conparentid = 0 and o.conislocal and c.relname <> $1 and c.oid not in (select objid from ext)
+
+    union all
+    select 5, c.relname::text, ic.relname::text, pg_get_indexdef(i.indexrelid)
+    from pg_index i join pg_class c on c.oid = i.indrelid join pg_class ic on ic.oid = i.indexrelid, s
+    where c.relnamespace = s.oid and c.relname <> $1 and c.oid not in (select objid from ext)
+      and not exists (select 1 from pg_constraint o where o.conindid = i.indexrelid and o.conrelid = i.indrelid and o.contype in ('p', 'u', 'x'))
+      and not exists (select 1 from pg_inherits h where h.inhrelid = i.indexrelid)
+
+    union all
+    select 7, sc.relname::text, '', 'alter sequence ' || quote_ident(sc.relname) || ' owned by ' || quote_ident(c.relname) || '.' || quote_ident(a.attname)
+    from pg_depend d join pg_class sc on sc.oid = d.objid join pg_class c on c.oid = d.refobjid join pg_attribute a on a.attrelid = c.oid and a.attnum = d.refobjsubid, s
+    where d.classid = 'pg_class'::regclass and d.refclassid = 'pg_class'::regclass and d.deptype = 'a' and sc.relkind = 'S' and sc.relnamespace = s.oid and d.refobjsubid > 0
+
+    union all
+    select 8, c.relname::text, g.tgname::text, pg_get_triggerdef(g.oid, true)
+    from pg_trigger g join pg_class c on c.oid = g.tgrelid, s
+    where c.relnamespace = s.oid and not g.tgisinternal and g.tgparentid = 0 and c.oid not in (select objid from ext)
+
+    union all
+    select 9, c.relname::text, '1', 'alter table ' || quote_ident(c.relname) || ' enable row level security'
+    from pg_class c, s where c.relnamespace = s.oid and c.relrowsecurity
+    union all
+    select 9, c.relname::text, '2', 'alter table ' || quote_ident(c.relname) || ' force row level security'
+    from pg_class c, s where c.relnamespace = s.oid and c.relforcerowsecurity
+    union all
+    select 9, c.relname::text, '3' || p.polname, 'create policy ' || quote_ident(p.polname) || ' on ' || quote_ident(c.relname)
+      || ' as ' || case when p.polpermissive then 'permissive' else 'restrictive' end
+      || ' for ' || case p.polcmd when 'r' then 'select' when 'a' then 'insert' when 'w' then 'update' when 'd' then 'delete' else 'all' end
+      || ' to ' || (select string_agg(case when r = 0 then 'public' else quote_ident(pg_get_userbyid(r)) end, ', ' order by r) from unnest(p.polroles) r)
+      || case when p.polqual is not null then ' using (' || pg_get_expr(p.polqual, p.polrelid) || ')' else '' end
+      || case when p.polwithcheck is not null then ' with check (' || pg_get_expr(p.polwithcheck, p.polrelid) || ')' else '' end
+    from pg_policy p join pg_class c on c.oid = p.polrelid, s where c.relnamespace = s.oid
+
+    union all
+    select 10, x.stxname::text, '', pg_get_statisticsobjdef(x.oid)
+    from pg_statistic_ext x, s where x.stxnamespace = s.oid
+
+    union all
+    select 11, c.relname::text, coalesce(a.attname::text, ''),
+      'comment on ' || case when d.objsubid > 0 then 'column ' || quote_ident(c.relname) || '.' || quote_ident(a.attname)
+        else case c.relkind when 'v' then 'view' when 'm' then 'materialized view' when 'S' then 'sequence' when 'i' then 'index' when 'I' then 'index' else 'table' end || ' ' || quote_ident(c.relname) end
+      || ' is ' || quote_literal(d.description)
+    from pg_description d join pg_class c on d.classoid = 'pg_class'::regclass and d.objoid = c.oid
+    left join pg_attribute a on a.attrelid = c.oid and a.attnum = d.objsubid, s
+    where c.relnamespace = s.oid and c.relkind <> 'c' and c.relname <> $1
+    union all
+    select 11, t.typname::text, '', 'comment on ' || case t.typtype when 'd' then 'domain' else 'type' end || ' ' || quote_ident(t.typname) || ' is ' || quote_literal(d.description)
+    from pg_description d join pg_type t on d.classoid = 'pg_type'::regclass and d.objoid = t.oid, s where t.typnamespace = s.oid
+    union all
+    select 11, p.proname::text, p.oid::regprocedure::text, 'comment on ' || case p.prokind when 'p' then 'procedure' else 'function' end || ' ' || p.oid::regprocedure::text || ' is ' || quote_literal(d.description)
+    from pg_description d join pg_proc p on d.classoid = 'pg_proc'::regclass and d.objoid = p.oid, s where p.pronamespace = s.oid
+    union all
+    select 11, coalesce(c.relname, t.typname)::text, o.conname::text, 'comment on constraint ' || quote_ident(o.conname) || ' on ' || case when o.contypid <> 0 then 'domain ' || quote_ident(t.typname) else quote_ident(c.relname) end || ' is ' || quote_literal(d.description)
+    from pg_description d join pg_constraint o on d.classoid = 'pg_constraint'::regclass and d.objoid = o.oid
+    left join pg_class c on c.oid = o.conrelid left join pg_type t on t.oid = o.contypid, s where o.connamespace = s.oid
+    union all
+    select 11, c.relname::text, g.tgname::text, 'comment on trigger ' || quote_ident(g.tgname) || ' on ' || quote_ident(c.relname) || ' is ' || quote_literal(d.description)
+    from pg_description d join pg_trigger g on d.classoid = 'pg_trigger'::regclass and d.objoid = g.oid join pg_class c on c.oid = g.tgrelid, s where c.relnamespace = s.oid
+    union all
+    select 11, c.relname::text, p.polname::text, 'comment on policy ' || quote_ident(p.polname) || ' on ' || quote_ident(c.relname) || ' is ' || quote_literal(d.description)
+    from pg_description d join pg_policy p on d.classoid = 'pg_policy'::regclass and d.objoid = p.oid join pg_class c on c.oid = p.polrelid, s where c.relnamespace = s.oid
+  ) x
+  order by k, t, n, v
+  """
+
+// ------------------------------------------------------------ MySQL
+
+/*
+  MySQL and MariaDB write each object's statement themselves (SHOW
+  CREATE). Foreign keys are off while it loads, so tables go in any order;
+  then functions and procedures, views (each after the views it reads),
+  triggers and events. DEFINER clauses are left out (the one loading is
+  the definer), and so is each table's next AUTO_INCREMENT value.
+*/
+private fn my_schema(db: Db, table: String) -> List[String]! {
+  var out = ["set foreign_key_checks = 0"]
+  var views: List[String] = []
+
+  for row in db.rows("select table_name, table_type from information_schema.tables where table_schema = database() and table_name <> ? order by table_name", [table])? {
+    let name = row[0] ?? ""
+    // A MariaDB sequence shows as one too, with `show create sequence`.
+    let kind = (row[1] ?? "").lower()
+    match kind {
+      "view" -> views.push(name)
+      _ -> out.push(without_auto_increment(show_create(db, "show create {if kind == "sequence" { "sequence" } else { "table" }} {mysql.identifier(name)}", 1)?))
+    }
+  }
+
+  for row in db.rows("select routine_name, routine_type from information_schema.routines where routine_schema = database() order by routine_type, routine_name", [])? {
+    out.push(without_definer(show_create(db, "show create {(row[1] ?? "").lower()} {mysql.identifier(row[0] ?? "")}", 2)?))
+  }
+
+  var texts: Map[String, String] = {}
+  for name in views {
+    texts[name] = without_definer(show_create(db, "show create view {mysql.identifier(name)}", 1)?)
+  }
+  for name in views_in_order(views, texts) {
+    out.push(texts[name] ?? "")
+  }
+
+  for row in db.rows("select trigger_name from information_schema.triggers where trigger_schema = database() order by event_object_table, action_timing, event_manipulation, action_order", [])? {
+    out.push(without_definer(show_create(db, "show create trigger {mysql.identifier(row[0] ?? "")}", 2)?))
+  }
+
+  for row in db.rows("select event_name from information_schema.events where event_schema = database() order by event_name", [])? {
+    out.push(without_definer(show_create(db, "show create event {mysql.identifier(row[0] ?? "")}", 3)?))
+  }
+
+  out.push("set foreign_key_checks = 1")
+  out
+}
+
+// Column `at` of the one row a SHOW CREATE gives.
+private fn show_create(db: Db, sql: String, at: Int) -> String! {
+  let rows = db.rows(sql, [])?
+  rows[0][at] ?? ""
+}
+
+// Each view after the views its statement names. The names are found in
+// the text, so a name inside a string can look like a cycle: then the
+// rest go in name order (MySQL itself never lets views form one).
+private fn views_in_order(names: List[String], texts: Map[String, String]) -> List[String] {
+  var out: List[String] = []
+  var placed: Map[String, Bool] = {}
+
+  while out.len() < names.len() {
+    var next = ""
+    for name in names {
+      if placed.has(name) {
+        continue
+      }
+      var ready = true
+      for other in names {
+        if other != name and not placed.has(other) and (texts[name] ?? "").contains(" `{other}`") {
+          ready = false
+          break
+        }
+      }
+      if ready {
+        next = name
+        break
+      }
+    }
+    if next == "" {
+      for name in names {
+        if not placed.has(name) {
+          next = name
+          break
+        }
+      }
+    }
+    placed[next] = true
+    out.push(next)
+  }
+
+  out
+}
+
+// "CREATE DEFINER=`root`@`%` PROCEDURE" without its DEFINER=... word.
+private fn without_definer(sql: String) -> String {
+  // Each " DEFINER=`user`@`host`" goes, up to the space after it.
+  let parts = sql.split(" DEFINER=")
+  var out = parts[0]
+  for i in 1..parts.len() {
+    let part = parts[i]
+    let user = part.split(" ")[0]
+    out = out + part.slice(user.len(), part.len())
+  }
+  out
+}
+
+// A table's options without "AUTO_INCREMENT=1043": the next value is data.
+private fn without_auto_increment(sql: String) -> String {
+  match sql.find(" AUTO_INCREMENT=") {
+    some(at) -> {
+      var end = at + 16
+      while end < sql.len() and sql.byte(end) >= 48 and sql.byte(end) <= 57 {
+        end += 1
+      }
+      sql.slice(0, at) + sql.slice(end, sql.len())
+    }
+    none -> sql
+  }
+}
+
+// ------------------------------------------------------------ SQLite
+
+// SQLite keeps each object's statement as written, in creation order.
+// Virtual tables' own tables (FTS5's) are made by the virtual table.
+private fn lite_schema(db: Db, table: String) -> List[String]! {
+  var out: List[String] = []
+  for row in db.rows("select sql from sqlite_master where sql is not null and name not like 'sqlite_%' and name <> ? and name not in (select name from pragma_table_list where type = 'shadow') order by rowid", [table])? {
+    out.push(row[0] ?? "")
+  }
+  out
+}
+
+// ================================================================ seeders
+
+/*
+  Data for a database, written in BinX (Laravel's seeders): the cities a
+  development database starts with, the accounts a test needs.
+
+    let seeders = [
+      migrate.seeder("cities", fn(db: migrate.Db) -> ! {
+        db.exec("insert into cities (name, population) values ($1, $2)", ["Montréal", "1762949"])
+      }),
+    ]
+    migrate.seed(db, seeders)
+
+  Each runs in a transaction of its own, so one that fails leaves nothing
+  behind and the ones before it stay. They run in the order given.
+*/
+type Seeder {
+  name: String
+  run: fn(Db) -> !
+}
+
+fn seeder(name: String, run: fn(Db) -> !) -> Seeder {
+  Seeder(name, run)
+}
+
+// Runs every seeder, in order, and says what each did.
+fn seed(db: Db, seeders: List[Seeder]) -> ! {
+  seed_quietly(db, seeders, false)
+}
+
+// Runs the one named `name` (NotFound, listing the names, when none is).
+fn seed_one(db: Db, seeders: List[Seeder], name: String) -> ! {
+  seed_named(db, seeders, name, false)
+}
+
+private fn seed_named(db: Db, seeders: List[Seeder], name: String, silent: Bool) -> ! {
+  for s in seeders {
+    if s.name == name {
+      return seed_quietly(db, [s], silent)
+    }
+  }
+
+  var names: List[String] = []
+  for s in seeders {
+    names.push(s.name)
+  }
+  NotFound("migrate: no seeder \"{name}\" ({if names.len() == 0 { "none given" } else { names.join(", ") }})", {"seeder": name})
+}
+
+private fn seed_quietly(db: Db, seeders: List[Seeder], silent: Bool) -> ! {
+  let session = db.pin()
+  let one = session.db
+
+  for s in seeders {
+    let started = time.now_ms()
+    one.run("begin") catch e {
+      session.unpin()
+      return e
+    }
+    let work = s.run
+    work(one) catch e {
+      one.run("rollback") catch ignored {}
+      session.unpin()
+      var out = e
+      out.message = "migrate: seeder {s.name} failed: {e.message}"
+      out.fields["seeder"] = s.name
+      return out
+    }
+    one.run("commit") catch e {
+      session.unpin()
+      return e
+    }
+    if not silent {
+      print("migrate: seeded {s.name} ({time.now_ms() - started} ms)")
+    }
+  }
+
+  session.unpin()
+}
+
 // ================================================================ files
 
 /*
@@ -2317,6 +3163,25 @@ fn create_sequential(dir: String, name: String) -> String! {
   merged. Never renumber a migration that was already applied somewhere.
   Gives each renaming, as "old -> new".
 */
+/*
+  Squashing, after a dump: removes the files of the migrations the dump
+  holds (Laravel's schema:dump --prune), and gives their paths. The
+  database's record keeps them, as `squashed` in status.
+*/
+fn prune(dir: String, migrations: List[Migration], schema: String) -> List[String]! {
+  let record = dumped_record(fs.read(schema))
+  var removed: List[String] = []
+
+  for m in migrations {
+    if m.path != "" and m.path.starts_with("{dir}/") and in_record(record, m.version) {
+      fs.remove(m.path)
+      removed.push(m.path)
+    }
+  }
+
+  removed
+}
+
 fn fix(dir: String) -> List[String]! {
   let numbers = numbering(dir)
   var next = numbers[0]
@@ -2439,6 +3304,9 @@ let USAGE = """
     validate             read every migration file, and say what's wrong
     create <name>        make a new migration named by the time (--sequential: by number)
     fix                  renumber the migrations named by a time to follow the numbered ones
+    dump [--prune]       write the schema and the record to schema.sql in the folder
+                         (--prune: then remove the migrations it holds)
+    seed [name]          run the seeders (or one), with migrate.cli_with_seeders
     help                 show this
 
   options:
@@ -2449,12 +3317,13 @@ let USAGE = """
     --strict               refuse migrations the check warns about
     --quiet                print nothing but failures
     --no-versioning        run without reading or writing the record (seed data)
+    --seed                 run the seeders after up, fresh or refresh
     --table <name>         the migrations table (binx_migrations)
     --lock-wait <ms>       how long to wait for another server's migrations
     --lock-timeout <ms>    how long a schema change may wait for a table's lock
   """
 
-let COMMANDS: List[String] = ["up", "migrate", "up-by-one", "up-to", "down", "down-to", "redo", "rollback", "reset", "refresh", "fresh", "status", "version", "install", "lint", "validate", "create", "fix"]
+let COMMANDS: List[String] = ["up", "migrate", "up-by-one", "up-to", "down", "down-to", "redo", "rollback", "reset", "refresh", "fresh", "status", "version", "install", "lint", "validate", "create", "fix", "dump", "seed"]
 
 /*
   A whole migration command line, for a project's own `migrate.bx`:
@@ -2468,6 +3337,15 @@ let COMMANDS: List[String] = ["up", "migrate", "up-by-one", "up-to", "down", "do
   once and ship it with the program.
 */
 fn cli(db: Db, dir: String, args: List[String]) -> ! {
+  cli_with_seeders(db, dir, [], args)
+}
+
+/*
+  The same, with seeders: `seed` runs them all (`seed cities`, one), and
+  `--seed` runs them after up, fresh or refresh. In production, `seed`
+  needs --force, as Laravel's db:seed does.
+*/
+fn cli_with_seeders(db: Db, dir: String, seeders: List[Seeder], args: List[String]) -> ! {
   var words: List[String] = []
   var flags: List[String] = []
   var table = "binx_migrations"
@@ -2519,7 +3397,7 @@ fn cli(db: Db, dir: String, args: List[String]) -> ! {
   }
 
   for f in flags {
-    if not has_text(["--pretend", "--force", "--allow-out-of-order", "--allow-changed", "--strict", "--quiet", "--no-versioning", "--sequential", "-s", "--help", "-h"], f) {
+    if not has_text(["--pretend", "--force", "--allow-out-of-order", "--allow-changed", "--strict", "--quiet", "--no-versioning", "--prune", "--seed", "--sequential", "-s", "--help", "-h"], f) {
       return Invalid("migrate: unknown option {f}\n{USAGE}")
     }
   }
@@ -2533,6 +3411,10 @@ fn cli(db: Db, dir: String, args: List[String]) -> ! {
 
   if not has_text(COMMANDS, command) {
     return Invalid("migrate: unknown command \"{command}\"\n{USAGE}")
+  }
+
+  if has_text(flags, "--seed") and not has_text(["up", "migrate", "fresh", "refresh"], command) {
+    return Invalid("migrate: --seed goes with up, migrate, fresh or refresh, not {command}")
   }
 
   // The commands that only read and write files.
@@ -2563,7 +3445,7 @@ fn cli(db: Db, dir: String, args: List[String]) -> ! {
     return
   }
 
-  var m = new(db, migrations)?.with_table(table).with_lock_timeout(lock_timeout)
+  var m = new(db, migrations)?.with_table(table).with_lock_timeout(lock_timeout).with_schema("{dir}/schema.sql")
   if lock_wait >= 0 {
     m = m.with_lock_wait(lock_wait)
   }
@@ -2611,6 +3493,29 @@ fn cli(db: Db, dir: String, args: List[String]) -> ! {
       }
     }
     "status" -> print(status_table(m.status()))
+    "seed" -> {
+      if is_production(m.env_name) and not has_text(flags, "--force") {
+        return Forbidden("migrate: `seed` writes data, and this is production ({m.env_name}): run it with --force if you mean it")
+      }
+      if words.len() > 1 {
+        seed_named(db, seeders, words[1], quiet)
+      } else {
+        seed_quietly(db, seeders, quiet)
+      }
+    }
+    "dump" -> {
+      let n = m.dump_to("{dir}/schema.sql")
+      if not quiet {
+        print("migrate: dumped the schema and {n} applied migrations to {dir}/schema.sql")
+      }
+      if has_text(flags, "--prune") {
+        for path in prune(dir, migrations, "{dir}/schema.sql") {
+          if not quiet {
+            print("migrate: removed {path}")
+          }
+        }
+      }
+    }
     "version" -> print("{m.version()}")
     _ -> {
       // lint: the only command left (unknown ones were refused above).
@@ -2626,6 +3531,10 @@ fn cli(db: Db, dir: String, args: List[String]) -> ! {
 
   if done.len() == 0 and not quiet and has_text(["up", "migrate", "up-by-one", "up-to", "down", "down-to", "redo", "reset", "rollback", "refresh", "fresh"], command) {
     print("migrate: nothing to do")
+  }
+
+  if has_text(flags, "--seed") and not has_text(flags, "--pretend") {
+    seed_quietly(db, seeders, quiet)
   }
 }
 

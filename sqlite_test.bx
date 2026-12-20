@@ -189,7 +189,10 @@ fn test_two_programs_at_once_run_each_migration_once() -> ! {
   for _ in 0..4 {
     match results.receive() ?? panic("closed") {
       ok(n) -> applied += n
-      err(_) -> applied -= 100
+      err(e) -> {
+        print("run failed: {e.message}")
+        applied -= 100
+      }
     }
   }
   assert_eq(applied, 3)
@@ -204,14 +207,23 @@ fn run_up(path: String, results: Channel[Int!]) {
       let n = match migrate.new(db, cities() ?? panic("cities")) {
         ok(m) -> match m.quiet().with_lock_wait(10_000).up() {
           ok(done) -> done.len()
-          err(e) -> -1000
+          err(e) -> {
+            print("up failed: {e.message}")
+            -1000
+          }
         }
-        err(e) -> -1000
+        err(e) -> {
+          print("new failed: {e.message}")
+          -1000
+        }
       }
       db.close()
       n
     }
-    err(e) -> -1000
+    err(e) -> {
+      print("connect failed: {e.message}")
+      -1000
+    }
   }
   results.send(r)
 }
@@ -370,4 +382,242 @@ fn test_a_closed_connection() -> ! {
   db.close()
   let message = failure(migrate.new(db, cities()?)?.quiet().up())
   assert(message.starts_with("sqlite: "), message)
+}
+
+// ------------------------------------------------------------ the schema dump
+
+fn test_dump_and_load_on_sqlite() -> ! {
+  let db = open("dump_a")?
+  let m = migrate.new(db, cities()?)?.quiet()
+  m.up()?
+  db.run("create virtual table notes using fts5 (body)")?
+  db.run("create index by_population on cities (population)")?
+
+  let text = m.dump()?
+  assert(text.contains("-- applied: 1 1 "), text)
+  assert(text.contains(" create_cities\n"), text)
+  assert(text.contains("CREATE VIRTUAL TABLE notes using fts5 (body);"), text)
+  assert(not text.contains("notes_data"), text)
+  assert(not text.contains("binx_migrations"), text)
+  assert(text.contains("-- migrate: begin\nCREATE TRIGGER keep_names"), text)
+
+  // Loaded into an empty database: the same schema, the same record.
+  fs.write(".test-dbs/dump_a.sql", text)?
+  let other = open("dump_b")?
+  let loaded = migrate.new(other, cities()?)?.with_schema(".test-dbs/dump_a.sql")
+  assert_eq(loaded.up()?.len(), 0)
+  assert_eq(states(loaded)?, "1:applied:1 2:applied:1 3:applied:1")
+  let again = loaded.dump()?
+  assert_eq(after_header(again), after_header(text))
+  assert_eq(db.value("select applied_at from binx_migrations where version = 2", [])?, other.value("select applied_at from binx_migrations where version = 2", [])?)
+
+  db.close()
+  other.close()
+}
+
+// A dump without its first lines (they say when it was made).
+fn after_header(text: String) -> String {
+  match text.find("\n-- applied:") {
+    some(at) -> text.slice(at, text.len())
+    none -> text
+  }
+}
+
+fn test_squashing_with_the_command_line() -> ! {
+  let dir = ".test-dbs/squash"
+  fs.remove_all(dir) catch ignored {}
+  fs.make_dir(dir)?
+  fs.write("{dir}/0001_create_cities.sql", "-- migrate: up\ncreate table cities (name text primary key);\n-- migrate: down\ndrop table cities;\n")?
+  fs.write("{dir}/0002_add_population.sql", "-- migrate: up\nalter table cities add column population integer;\n-- migrate: down\nalter table cities drop column population;\n")?
+  let db = open("squash")?
+  migrate.cli(db, dir, ["up", "--quiet"])?
+
+  // Dump, and remove the two files it holds.
+  migrate.cli(db, dir, ["dump", "--prune"])?
+  assert_eq(fs.exists("{dir}/schema.sql"), true)
+  assert_eq(fs.exists("{dir}/0001_create_cities.sql"), false)
+  assert_eq(fs.list(dir)?.len(), 1)
+
+  // A third migration after the squash.
+  fs.write("{dir}/0003_add_mayor.sql", "-- migrate: up\nalter table cities add column mayor text;\n-- migrate: down\nalter table cities drop column mayor;\n")?
+  migrate.cli(db, dir, ["up", "--quiet"])?
+
+  let m = migrate.new(db, migrate.files(dir)?)?.with_schema("{dir}/schema.sql").quiet()
+  assert_eq(states(m)?, "1:squashed:1 2:squashed:1 3:applied:2")
+  assert_eq(m.down()?.len(), 1)
+  assert_eq(failure(m.down()), "migrate: version 2 (add_population) is in the schema dump ({dir}/schema.sql), squashed, so it can't be rolled back: `fresh` starts over from the dump")
+
+  // A new database: the dump, then the migration after it.
+  let fresh_db = open("squash_new")?
+  migrate.cli(fresh_db, dir, ["up"])?
+  assert_eq(number(fresh_db, "select count(*) from binx_migrations")?, 3)
+  assert_eq(number(fresh_db, "select count(*) from pragma_table_info('cities') where name = 'mayor'")?, 1)
+
+  // fresh starts over from the dump too; pretending shows it.
+  let again = migrate.new(fresh_db, migrate.files(dir)?)?.with_schema("{dir}/schema.sql").quiet().force()
+  assert_eq(again.fresh()?.len(), 2)
+  assert_eq(number(fresh_db, "select count(*) from binx_migrations")?, 3)
+  let shown = migrate.new(open("squash_pretend")?, migrate.files(dir)?)?.with_schema("{dir}/schema.sql").pretend()
+  assert_eq(shown.up()?.len(), 1)
+
+  db.close()
+  fresh_db.close()
+  fs.remove_all(dir)?
+}
+
+fn test_a_dump_that_fails_to_load() -> ! {
+  fs.write(".test-dbs/broken.sql", "-- applied: 1 1 - - create_cities\n-- migrate: up\ncreate table cities (name text);\ninsert into nowhere values (1);\n")?
+  let db = open("broken_load")?
+  let m = migrate.new(db, [])?.with_schema(".test-dbs/broken.sql").quiet()
+  assert_eq(failure(m.up()), "migrate: .test-dbs/broken.sql failed at statement 2 of 2: sqlite: no such table: nowhere [1]")
+
+  // Nothing of it stayed, record included.
+  assert_eq(number(db, "select count(*) from sqlite_master where name = 'cities'")?, 0)
+  assert_eq(m.version()?, 0)
+
+  // A record line without a time or a checksum, and a short one, ignored.
+  fs.write(".test-dbs/plain.sql", "-- applied: 1 1 - - create cities\n-- applied: 2\n-- migrate: up\ncreate table cities (name text);\n")?
+  let plain = migrate.new(db, [])?.with_schema(".test-dbs/plain.sql").quiet()
+  plain.up()?
+  assert_eq(states(plain)?, "1:squashed:1")
+  db.close()
+}
+
+// ------------------------------------------------------------ seeders
+
+fn add_city(db: migrate.Db) -> ! {
+  db.exec("insert into cities (name, population) values (?, ?)", ["Trois-Rivières", "139163"])
+}
+
+fn add_nothing(db: migrate.Db) -> ! {
+  db.exec("insert into cities (name) values ('half')", [])
+  db.exec("insert into nowhere values (1)", [])
+}
+
+fn test_seeders() -> ! {
+  let db = open("seeders")?
+  migrate.new(db, cities()?)?.quiet().up()?
+  let seeders = [migrate.seeder("cities", add_city), migrate.seeder("broken", add_nothing)]
+
+  migrate.seed_one(db, seeders, "cities")?
+  assert_eq(number(db, "select count(*) from cities where name = 'Trois-Rivières'")?, 1)
+
+  // The broken one leaves nothing; the one before it stays.
+  match migrate.seed(db, [migrate.seeder("more", add_more), seeders[1]]) {
+    ok -> panic("seeded")
+    err(e) -> assert_eq(e.message, "migrate: seeder broken failed: sqlite: no such table: nowhere [1]")
+  }
+  assert_eq(number(db, "select count(*) from cities where name = 'half'")?, 0)
+  assert_eq(number(db, "select count(*) from cities where name = 'Saint-Jérôme'")?, 1)
+
+  match migrate.seed_one(db, seeders, "mayors") {
+    ok -> panic("seeded")
+    err(e) -> assert_eq(e.message, "migrate: no seeder \"mayors\" (cities, broken)")
+  }
+  match migrate.seed_one(db, [], "mayors") {
+    ok -> panic("seeded")
+    err(e) -> assert_eq(e.message, "migrate: no seeder \"mayors\" (none given)")
+  }
+  db.close()
+}
+
+fn test_seeders_on_the_command_line() -> ! {
+  let dir = ".test-dbs/seed_migrations"
+  fs.remove_all(dir) catch ignored {}
+  fs.make_dir(dir)?
+  fs.write("{dir}/0001_create_cities.sql", "-- migrate: up\ncreate table cities (name text primary key, population integer);\n-- migrate: down\ndrop table cities;\n")?
+  let db = open("seed_cli")?
+  let seeders = [migrate.seeder("cities", add_city), migrate.seeder("more", add_more)]
+  let first = [seeders[0]]
+
+  migrate.cli_with_seeders(db, dir, first, ["up", "--seed", "--quiet"])?
+  assert_eq(number(db, "select count(*) from cities")?, 1)
+  migrate.cli_with_seeders(db, dir, first, ["fresh", "--seed", "--force"])?
+  assert_eq(number(db, "select count(*) from cities")?, 1)
+
+  // Once is enough: the city is already there.
+  assert_eq(failure_of(migrate.cli_with_seeders(db, dir, seeders, ["seed", "cities", "--quiet"])), "migrate: seeder cities failed: sqlite: UNIQUE constraint failed: cities.name [1555]")
+  migrate.cli_with_seeders(db, dir, seeders, ["seed", "more"])?
+  assert_eq(number(db, "select count(*) from cities")?, 2)
+
+  // Pretending seeds nothing.
+  migrate.cli_with_seeders(db, dir, seeders, ["fresh", "--seed", "--pretend", "--force", "--quiet"])?
+  assert_eq(number(db, "select count(*) from cities")?, 2)
+
+  assert_eq(failure_of(migrate.cli_with_seeders(db, dir, seeders, ["down", "--seed"])), "migrate: --seed goes with up, migrate, fresh or refresh, not down")
+  env.set("APP_ENV", "production")?
+  assert_eq(failure_of(migrate.cli_with_seeders(db, dir, seeders, ["seed"])), "migrate: `seed` writes data, and this is production (production): run it with --force if you mean it")
+  migrate.cli_with_seeders(db, dir, [migrate.seeder("third", add_third)], ["seed", "--force", "--quiet"])?
+  assert_eq(number(db, "select count(*) from cities")?, 3)
+  env.set("APP_ENV", "")?
+  db.close()
+  fs.remove_all(dir)?
+}
+
+fn add_third(db: migrate.Db) -> ! {
+  db.exec("insert into cities (name) values ('Rouyn-Noranda')", [])
+}
+
+fn add_more(db: migrate.Db) -> ! {
+  db.exec("insert into cities (name) values ('Saint-Jérôme')", [])
+}
+
+fn failure_of(r: !) -> String {
+  match r {
+    ok -> "ok"
+    err(e) -> e.message
+  }
+}
+
+// ------------------------------------------------------------ odd corners
+
+fn shown(cell: String?) -> String {
+  match cell {
+    some(s) -> s
+    none -> "NULL"
+  }
+}
+
+fn test_cells_of_every_kind() -> ! {
+  let db = open("cells")?
+  let row = db.rows("select null, 1.5, x'ff00', x'4142', 7, 'Lévis'", [])? [0]
+  var seen: List[String] = []
+  for cell in row {
+    seen.push(shown(cell))
+  }
+  assert_eq(seen.join(" "), "NULL 1.5 ff00 AB 7 Lévis")
+  db.close()
+}
+
+fn test_a_dump_whose_record_cant_be_read() -> ! {
+  let db = open("odd_record")?
+  db.run("create table binx_migrations (version integer)")?
+  match migrate.new(db, [])?.dump() {
+    ok(_) -> panic("dumped")
+    err(e) -> assert_eq(e.message.contains("no such column"), true)
+  }
+
+  // Nothing was left open: the database still takes a transaction.
+  db.run("begin")?
+  db.run("rollback")?
+  db.close()
+}
+
+fn commits_by_itself(db: migrate.Db) -> ! {
+  db.run("insert into cities (name) values ('Gaspé')")
+  db.run("commit")
+}
+
+fn test_a_seeder_that_ends_its_transaction() -> ! {
+  let db = open("seed_commits")?
+  migrate.new(db, cities()?)?.quiet().up()?
+  assert_eq(failure_of(migrate.seed(db, [migrate.seeder("commits", commits_by_itself)])), "sqlite: cannot commit - no transaction is active [1]")
+  assert_eq(number(db, "select count(*) from cities where name = 'Gaspé'")?, 1)
+  db.close()
+}
+
+fn test_seeding_a_closed_database() -> ! {
+  let db = open("seed_closed")?
+  db.close()
+  assert_eq(failure_of(migrate.seed(db, [migrate.seeder("cities", add_city)])) != "ok", true)
 }
