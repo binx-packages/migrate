@@ -1,0 +1,373 @@
+// Every command against SQLite, built into BinX: no server to start. Each
+// test works in a database file of its own.
+
+import env
+import fs
+import migrate
+import sqlite
+import time
+
+// ------------------------------------------------------------ helpers
+
+// A new, empty database file named for the test, in .test-dbs (which
+// ./test.sh removes at the end).
+fn fresh_file(name: String) -> String {
+  fs.make_dir(".test-dbs") catch ignored {}
+  for suffix in ["", "-wal", "-shm", "-journal"] {
+    fs.remove(".test-dbs/{name}.db{suffix}") catch ignored {}
+  }
+  ".test-dbs/{name}.db"
+}
+
+fn open(name: String) -> migrate.Db! {
+  migrate.connect("sqlite:{fresh_file(name)}")
+}
+
+fn number(db: migrate.Db, sql: String) -> Int! {
+  db.value(sql, []).to_int() ?? -1
+}
+
+fn tables(db: migrate.Db) -> Int! {
+  number(db, "select count(*) from sqlite_master where type = 'table' and name <> 'binx_migrations'")
+}
+
+fn failure(r: List[migrate.Done]!) -> String {
+  match r {
+    ok(done) -> "ok: {done.len()}"
+    err(e) -> e.message
+  }
+}
+
+fn states(m: migrate.Migrator) -> String! {
+  var out: List[String] = []
+  for s in m.status() {
+    out.push("{s.version}:{s.state}:{s.batch}")
+  }
+  out.join(" ")
+}
+
+// Three migrations about Quebec's cities, the third with a foreign key.
+fn cities() -> List[migrate.Migration]! {
+  [
+    migrate.inline(1, "create_cities", """
+      -- migrate: up
+      create table cities (name text primary key, population integer);
+
+      -- migrate: down
+      drop table cities;
+      """)?,
+    migrate.inline(2, "add_province", """
+      -- migrate: up
+      alter table cities add column province text default 'QC';
+
+      -- migrate: down
+      alter table cities drop column province;
+      """)?,
+    migrate.inline(3, "seed", """
+      -- migrate: up
+      insert into cities (name, population) values ('Montréal', 1762949), ('Québec', 549459);
+      create table mayors (city text references cities (name), name text);
+      create view big as select name from cities where population > 1000000;
+      create trigger keep_names after delete on cities begin delete from mayors where city = old.name; end;
+
+      -- migrate: down
+      drop trigger keep_names;
+      drop view big;
+      drop table mayors;
+      delete from cities;
+      """)?,
+  ]
+}
+
+// ------------------------------------------------------------ tests
+
+fn test_up_down_and_status() -> ! {
+  let db = open("up_down")?
+  assert_eq(db.dialect().name(), "SQLite")
+  let m = migrate.new(db, cities()?)?.quiet()
+
+  assert_eq(m.up()?.len(), 3)
+  assert_eq(states(m)?, "1:applied:1 2:applied:1 3:applied:1")
+  assert_eq(m.version()?, 3)
+  assert_eq(number(db, "select count(*) from cities")?, 2)
+  assert_eq(db.value("select province from cities where name = ?", ["Québec"])?, "QC")
+  assert_eq(m.up()?.len(), 0)
+
+  // The record, with its time as ISO text in UTC.
+  let at = db.value("select applied_at from binx_migrations where version = 1", [])?
+  assert_eq(at.ends_with("Z") and at.contains("T"), true)
+
+  assert_eq(m.down()?.len(), 1)
+  assert_eq(m.version()?, 2)
+  assert_eq(m.rollback()?.len(), 2)
+  assert_eq(tables(db)?, 0)
+  assert_eq(m.refresh()?.len(), 3)
+  db.close()
+}
+
+fn test_a_failure_undoes_its_migration_only() -> ! {
+  let db = open("undo")?
+  let m = migrate.new(db, [
+    cities()? [0],
+    migrate.inline(2, "broken", """
+      -- migrate: up
+      create table streets (name text);
+      insert into nowhere values (1);
+      """)?,
+  ])?.quiet()
+
+  let message = failure(m.up())
+  assert_eq(message.contains("no such table: nowhere"), true)
+
+  // The first is applied and kept; the second, schema change and all, isn't.
+  assert_eq(states(m)?, "1:applied:1 2:pending:0")
+  assert_eq(number(db, "select count(*) from sqlite_master where name = 'cities'")?, 1)
+  assert_eq(number(db, "select count(*) from sqlite_master where name = 'streets'")?, 0)
+
+  // And the lock is given back: the database takes writes again.
+  db.run("insert into cities (name) values ('Laval')")?
+  db.close()
+}
+
+fn test_fresh_drops_everything() -> ! {
+  let db = open("fresh")?
+  let m = migrate.new(db, cities()?)?.quiet().force()
+  m.up()?
+  db.run("create table by_hand (x integer references cities (name))")?
+  assert_eq(m.fresh()?.len(), 4)
+  assert_eq(states(m)?, "1:applied:1 2:applied:1 3:applied:1")
+  assert_eq(number(db, "select count(*) from sqlite_master where name = 'by_hand'")?, 0)
+  assert_eq(number(db, "select count(*) from sqlite_master where type in ('view', 'trigger')")?, 2)
+  db.close()
+}
+
+fn test_pretending_changes_nothing() -> ! {
+  let db = open("pretend")?
+  let done = migrate.new(db, cities()?)?.quiet().pretend().up()?
+  assert_eq(done.len(), 3)
+  assert_eq(tables(db)?, 0)
+  db.close()
+}
+
+// Holds the database's write lock for `ms`, from another connection.
+fn hold_lock(path: String, ms: Int, held: Channel[Bool]) {
+  let other = sqlite.open(path) ?? panic("open")
+  other.run("begin immediate") ?? panic("begin")
+  held.send(true)
+  time.sleep(ms)
+  other.run("rollback") ?? panic("rollback")
+  other.close()
+}
+
+fn test_another_program_holding_the_lock() -> ! {
+  let path = fresh_file("locked")
+  let db = migrate.connect("sqlite:{path}?busy_timeout=50")?
+  let held: Channel[Bool] = channel()
+
+  // Held for longer than the wait: Unavailable, nothing applied.
+  spawn hold_lock(path, 1_500, held)
+  let _ = held.receive()
+  let m = migrate.new(db, cities()?)?.quiet().with_lock_wait(300)
+  assert_eq(failure(m.up()).contains("another server is running migrations"), true)
+  time.sleep(1_500)
+  assert_eq(states(m)?, "1:pending:0 2:pending:0 3:pending:0")
+
+  // Held for a moment: it waits, then runs.
+  spawn hold_lock(path, 300, held)
+  let _ = held.receive()
+  assert_eq(migrate.new(db, cities()?)?.with_lock_wait(5_000).up()?.len(), 3)
+  db.close()
+}
+
+fn test_two_programs_at_once_run_each_migration_once() -> ! {
+  let path = fresh_file("twice")
+  let results: Channel[Int!] = channel()
+  for _ in 0..4 {
+    spawn run_up(path, results)
+  }
+  var applied = 0
+  for _ in 0..4 {
+    match results.receive() ?? panic("closed") {
+      ok(n) -> applied += n
+      err(_) -> applied -= 100
+    }
+  }
+  assert_eq(applied, 3)
+  let db = migrate.connect("sqlite:{path}")?
+  assert_eq(number(db, "select count(*) from binx_migrations")?, 3)
+  db.close()
+}
+
+fn run_up(path: String, results: Channel[Int!]) {
+  let r = match migrate.connect("sqlite:{path}") {
+    ok(db) -> {
+      let n = match migrate.new(db, cities() ?? panic("cities")) {
+        ok(m) -> match m.quiet().with_lock_wait(10_000).up() {
+          ok(done) -> done.len()
+          err(e) -> -1000
+        }
+        err(e) -> -1000
+      }
+      db.close()
+      n
+    }
+    err(e) -> -1000
+  }
+  results.send(r)
+}
+
+fn test_a_pool_and_a_lock_timeout() -> ! {
+  let path = fresh_file("pooled")
+  let pool = sqlite.pool(path, 2)?
+  let db = migrate.Sqlite(pool)
+  let m = migrate.new(db, cities()?)?.quiet().with_lock_timeout(2_000)
+  assert_eq(m.up()?.len(), 3)
+
+  // The pool still works, and its connections wait their default again.
+  assert_eq(number(db, "select count(*) from cities")?, 2)
+  assert_eq(number(db, "pragma busy_timeout")?, 5000)
+  pool.close()
+}
+
+fn test_files_and_the_address() -> ! {
+  fs.remove_all(".test-dbs/lite_migrations") catch ignored {}
+  fs.make_dir(".test-dbs/lite_migrations")?
+  fs.write(".test-dbs/lite_migrations/0001_create_streets.sql", "-- migrate: up\ncreate table streets (name text not null);\n-- migrate: down\ndrop table streets;\n")?
+  let db = migrate.connect("sqlite://{fresh_file("files")}")?
+  assert_eq(migrate.new(db, migrate.files(".test-dbs/lite_migrations")?)?.quiet().up()?.len(), 1)
+  db.close()
+  fs.remove_all(".test-dbs/lite_migrations")?
+
+  // An address SQLite can't open.
+  match migrate.connect("sqlite:no/such/folder/x.db?mode=rw") {
+    ok(_) -> panic("opened")
+    err(e) -> assert_eq(e.message.starts_with("sqlite: "), true)
+  }
+  match migrate.connect("redis://localhost") {
+    ok(_) -> panic("connected")
+    err(e) -> assert_eq(e.message.contains("sqlite:"), true)
+  }
+}
+
+fn test_the_check_on_sqlite() -> ! {
+  let ms = [
+    migrate.inline(1, "a", "-- migrate: up\nalter table cities add column code text not null;\ncreate index by_code on cities (code);\n")?,
+  ]
+  var rules: List[String] = []
+  for w in migrate.lint(ms, migrate.SQLite) {
+    rules.push(w.rule)
+  }
+  // SQLite has one writer at a time: only the rules about deploys apply.
+  assert_eq(rules.join(","), "not-null-without-default")
+}
+
+fn test_a_read_only_database_says_so() -> ! {
+  let path = fresh_file("read_only")
+  let w = sqlite.open(path)?
+  w.run("create table x (n integer)")?
+  w.close()
+
+  let db = migrate.connect("sqlite:{path}?mode=ro")?
+  let m = migrate.new(db, cities()?)?.quiet()
+  assert_eq(failure(m.up()), "sqlite: attempt to write a readonly database [8]")
+  db.close()
+}
+
+// ------------------------------------------------------------ envsub
+
+fn test_environment_variables_in_sql() -> ! {
+  env.set("BINX_MIGRATE_CITY", "Gatineau")?
+  env.set("BINX_MIGRATE_EMPTY", "")?
+  let db = open("envsub")?
+  let m = migrate.new(db, [
+    cities()? [0],
+    migrate.inline(2, "envsub", """
+      -- migrate: up
+      insert into cities (name) values ('$\{BINX_MIGRATE_CITY}');
+      -- migrate: envsub on
+      insert into cities (name) values ('$\{BINX_MIGRATE_CITY}');
+      insert into cities (name) values ('$\{BINX_MIGRATE_UNSET:-Lévis}');
+      insert into cities (name) values ('$\{BINX_MIGRATE_EMPTY:-Sherbrooke}');
+      insert into cities (name) values ('x$\{BINX_MIGRATE_EMPTY-Rimouski}');
+      insert into cities (name) values ('$\{BINX_MIGRATE_UNSET-Saguenay}');
+      -- migrate: envsub off
+      insert into cities (name) values ('$\{BINX_MIGRATE_CITY}2');
+
+      -- migrate: down
+      delete from cities;
+      """)?,
+  ])?.quiet()
+
+  // As written until it runs.
+  assert_eq(m.migrations[1].up_statements()[1], "insert into cities (name) values ('$\{BINX_MIGRATE_CITY}')")
+
+  m.up()?
+  var names: List[String] = []
+  for row in db.rows("select name from cities order by rowid", [])? {
+    names.push(row[0] ?? "")
+  }
+  assert_eq(names.join(","), "$\{BINX_MIGRATE_CITY},Gatineau,Lévis,Sherbrooke,x,Saguenay,$\{BINX_MIGRATE_CITY}2")
+  db.close()
+}
+
+fn test_environment_variable_mistakes() -> ! {
+  let db = open("envsub_bad")?
+  for body in ["'$\{BINX_MIGRATE_UNSET}'", "'$\{BINX_MIGRATE_CITY'", "'$\{1ABC}'", "'$\{}'", "'$\{A B}'"] {
+    let m = migrate.new(db, [migrate.inline(1, "bad", "-- migrate: up\n-- migrate: envsub on\nselect {body};\n")?])?.quiet()
+    let message = failure(m.up())
+    assert(message.starts_with("migrate: 1_bad: "), message)
+    assert_eq(m.version()?, 0)
+  }
+  let m = migrate.new(db, [migrate.inline(1, "bad", "-- migrate: up\n-- migrate: envsub on\nselect '$\{BINX_MIGRATE_UNSET}';\n")?])?.quiet()
+  assert_eq(failure(m.up()), "migrate: 1_bad: the environment variable BINX_MIGRATE_UNSET isn't set (give a default with $\{BINX_MIGRATE_UNSET:-value})")
+
+  // goose's spelling.
+  let goose = migrate.inline(2, "goose", "-- +goose Up\n-- +goose ENVSUB ON\nselect '$\{BINX_MIGRATE_UNSET:-ok}';\n-- +goose ENVSUB OFF\n")?
+  assert_eq(migrate.new(db, [goose])?.quiet().up()?.len(), 1)
+  db.close()
+}
+
+// ------------------------------------------------------------ without recording
+
+fn test_without_recording() -> ! {
+  let db = open("unrecorded")?
+  let seed = migrate.new(db, cities()?)?.quiet().without_recording()
+
+  assert_eq(seed.up()?.len(), 3)
+  assert_eq(number(db, "select count(*) from sqlite_master where name = 'binx_migrations'")?, 0)
+  assert_eq(seed.redo()?.len(), 2)
+  assert_eq(number(db, "select count(*) from sqlite_master where name = 'mayors'")?, 1)
+  assert_eq(seed.down()?.len(), 1)
+  assert_eq(number(db, "select count(*) from sqlite_master where name = 'mayors'")?, 0)
+  assert_eq(seed.pretend().down_to(0)?.len(), 3)
+
+  let skipped = "reads the record of applied migrations, which without_recording() (--no-versioning) skips"
+  assert(failure(seed.rollback()).contains(skipped), "rollback")
+  assert(failure(seed.reset()).contains(skipped), "reset")
+  assert(failure(seed.fresh()).contains(skipped), "fresh")
+  assert(failure(seed.refresh()).contains(skipped), "refresh")
+  db.close()
+}
+
+fn test_the_command_line_on_sqlite() -> ! {
+  let dir = ".test-dbs/cli_migrations"
+  fs.remove_all(dir) catch ignored {}
+  fs.make_dir(dir)?
+  fs.write("{dir}/0001_seed.sql", "-- migrate: up\ncreate table if not exists seen (n integer);\ninsert into seen values (1);\n-- migrate: down\ndelete from seen;\n")?
+  let db = open("cli")?
+
+  // Twice without the record: it runs twice.
+  migrate.cli(db, dir, ["up", "--no-versioning", "--quiet"])?
+  migrate.cli(db, dir, ["up", "--no-versioning", "--quiet"])?
+  assert_eq(number(db, "select count(*) from seen")?, 2)
+  assert_eq(number(db, "select count(*) from sqlite_master where name = 'binx_migrations'")?, 0)
+  db.close()
+  fs.remove_all(dir)?
+}
+
+fn test_a_closed_connection() -> ! {
+  let db = open("closed")?
+  db.close()
+  let message = failure(migrate.new(db, cities()?)?.quiet().up())
+  assert(message.starts_with("sqlite: "), message)
+}

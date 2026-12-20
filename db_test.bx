@@ -36,11 +36,13 @@ fn dbs(name: String) -> List[migrate.Db]! {
   out
 }
 
-// SQL that differs between the two.
+// SQL that differs between the two. (SQLite has tests of its own, in
+// sqlite_test.bx.)
 fn either(db: migrate.Db, pg: String, my: String) -> String {
   match db.dialect() {
     PostgreSQL -> pg
     MySQL -> my
+    SQLite -> panic("db_test.bx runs on PostgreSQL and MySQL")
   }
 }
 
@@ -267,6 +269,7 @@ fn test_fresh_drops_everything_then_migrates() -> ! {
         db.run("create procedure nothing() select 1")
         db.run("create function twice(n int) returns int deterministic return n * 2")
       }
+      SQLite -> panic("db_test.bx runs on PostgreSQL and MySQL")
     }
 
     // Pretending drops nothing.
@@ -392,6 +395,7 @@ fn test_a_failure_rolls_back_and_says_where() -> ! {
         assert(e.message.ends_with("(statements 1 to 1 stay done: MySQL commits each schema change at once)"), e.message)
         assert_eq(number(db, "select count(*) from information_schema.tables where table_schema = database() and table_name = 'half'"), 1)
       }
+      SQLite -> panic("db_test.bx runs on PostgreSQL and MySQL")
     }
 
     // The first statement failing needs no note.
@@ -641,6 +645,7 @@ fn test_a_busy_table_makes_a_change_give_up() -> ! {
       MySQL -> {
         other.run("lock tables cities write")
       }
+      SQLite -> panic("db_test.bx runs on PostgreSQL and MySQL")
     }
 
     let e = err_of(m.up())
@@ -718,10 +723,10 @@ fn test_the_check_before_up() -> ! {
 }
 
 fn test_connecting_by_address() -> ! {
-  let e = err_of_db(migrate.connect("sqlite://cities.db"))
+  let e = err_of_db(migrate.connect("redis://cities"))
   assert_eq(kind(e), "Invalid")
-  assert_eq(e.message, "migrate: the address starts with postgres://, postgresql://, mysql:// or mariadb:// (set DATABASE_URL), not \"sqlite\"")
-  assert_eq(err_of_db(migrate.connect("")).message, "migrate: the address starts with postgres://, postgresql://, mysql:// or mariadb:// (set DATABASE_URL), not \"\"")
+  assert_eq(e.message, "migrate: the address starts with postgres://, postgresql://, mysql://, mariadb:// or sqlite: (set DATABASE_URL), not \"redis\"")
+  assert_eq(err_of_db(migrate.connect("")).message, "migrate: the address starts with postgres://, postgresql://, mysql://, mariadb:// or sqlite: (set DATABASE_URL), not \"\"")
 
   migrate.connect(PG.replace("postgres://", "postgresql://")).close()
   migrate.connect(MY.replace("mysql://", "mariadb://")).close()

@@ -166,6 +166,46 @@ fn test_blocks_keep_their_semicolons() -> ! {
   assert_eq(m.down_statements()[0], "drop trigger t")
 }
 
+// A trigger's BEGIN ... END body stays one statement without the
+// begin/end directives, as SQLite (and MySQL) triggers are written.
+fn test_trigger_bodies_stay_whole() -> ! {
+  let m = migrate.inline(9, "triggers", """
+    -- migrate: up
+    create trigger keep after delete on cities begin
+      delete from mayors where city = old.name;
+      insert into log values ('gone', case when old.population > 1000000 then 'big' else 'small' end);
+    end;
+    create table log (what text, size text);
+    create definer = current_user trigger grow before insert on cities for each row begin
+      if new.population < 0 then
+        set new.population = 0;
+      end if;
+      while new.population > 99999999 do
+        set new.population = new.population / 10;
+      end while;
+    end;
+    -- not a trigger: "begin" ends at the first semicolon
+    begin;
+    """)
+
+  let up = m.up_statements()
+  assert_eq(up.len(), 4)
+  assert_eq(up[0].starts_with("create trigger keep") and up[0].ends_with("end"), true)
+  assert_eq(up[1], "create table log (what text, size text)")
+  assert_eq(up[2].ends_with("end while;\nend"), true)
+  assert_eq(up[3].ends_with("begin"), true)
+
+  // Unfinished at the end of the file: what's left is one statement.
+  let open = migrate.inline(10, "open", "-- migrate: up\ncreate trigger t after insert on a begin\n  delete from b;\n")
+  assert_eq(open.up_statements().len(), 1)
+
+  // A word "trigger" too far into the statement isn't a trigger.
+  let late = migrate.inline(11, "late", "-- migrate: up\ncreate table a (x int, y int, z int, trigger int, begin int);\ncreate table b (n int);\n")
+  assert_eq(late.up_statements().len(), 2)
+  let column = migrate.inline(12, "column", "-- migrate: up\ncreate table a (trigger int, begin int);\ncreate table b (n int);\n")
+  assert_eq(column.up_statements().len(), 2)
+}
+
 // ------------------------------------------------------------ mistakes
 
 fn test_mistakes_in_a_file_say_where() {
@@ -179,8 +219,8 @@ fn test_mistakes_in_a_file_say_where() {
   assert_eq(failure(migrate.inline(1, "x", "-- migrate: up\n-- migrate: end")), "Invalid: migrate: migration 1_x line 2: `-- migrate: end` without a `-- migrate: begin`")
   assert_eq(failure(migrate.inline(1, "x", "-- migrate: up\n-- migrate: begin\nselect 1;")), "Invalid: migrate: migration 1_x line 2: `-- migrate: begin` is never closed by `-- migrate: end`")
   assert_eq(failure(migrate.inline(1, "x", "-- migrate: up\n-- migrate: begin\n-- migrate: down")), "Invalid: migrate: migration 1_x line 3: `-- migrate: down` inside a begin...end block (close it with `-- migrate: end`)")
-  assert_eq(failure(migrate.inline(1, "x", "-- migrate: up\n-- migrate: sideways")), "Invalid: migrate: migration 1_x line 2: unknown directive `-- migrate: sideways` (up, down, no transaction, begin, end, allow)")
-  assert_eq(failure(migrate.inline(1, "x", "-- +goose Up\n-- +goose Sideways")), "Invalid: migrate: migration 1_x line 2: unknown directive `-- +goose Sideways` (up, down, no transaction, begin, end, allow)")
+  assert_eq(failure(migrate.inline(1, "x", "-- migrate: up\n-- migrate: sideways")), "Invalid: migrate: migration 1_x line 2: unknown directive `-- migrate: sideways` (up, down, no transaction, begin, end, allow, envsub on, envsub off)")
+  assert_eq(failure(migrate.inline(1, "x", "-- +goose Up\n-- +goose Sideways")), "Invalid: migrate: migration 1_x line 2: unknown directive `-- +goose Sideways` (up, down, no transaction, begin, end, allow, envsub on, envsub off)")
   assert_eq(failure(migrate.inline(1, "x", "-- nothing here")), "Invalid: migrate: migration 1_x has no `-- migrate: up` section")
   assert_eq(failure(migrate.inline(0, "x", "-- migrate: up")), "Invalid: migrate: a migration's version is above 0, not 0")
 }

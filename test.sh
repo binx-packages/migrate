@@ -29,7 +29,7 @@ image=${DB_IMAGE:-mysql:8.4}
 pg=binx-migrate-postgres
 my=binx-migrate-mysql
 docker rm -fv "$pg" "$my" >/dev/null 2>&1 || true
-trap 'docker rm -fv "$pg" "$my" >/dev/null 2>&1' EXIT
+trap 'docker rm -fv "$pg" "$my" >/dev/null 2>&1; rm -rf .test-dbs' EXIT
 
 docker run -d --name "$pg" -p 127.0.0.1:57432:5432 --tmpfs /var/lib/postgresql \
   -e POSTGRES_PASSWORD=secret -e POSTGRES_DB=shop "postgres:$pg_version-alpine" >/dev/null

@@ -3,3 +3,4 @@
 /examples/.binx/
 /.compiler/
 .tmp-*
+/.test-dbs/

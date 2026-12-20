@@ -1,6 +1,6 @@
 # migrate
 
-Database migrations for [BinX](https://github.com/binx-lang/compiler), on PostgreSQL and MySQL (or MariaDB), written in BinX.
+Database migrations for [BinX](https://github.com/binx-lang/compiler), on PostgreSQL, MySQL (or MariaDB) and SQLite, written in BinX.
 
 ```sh
 binx add github.com/binx-packages/migrate
@@ -33,14 +33,14 @@ drop table cities;
 What it does, in short:
 
 - **Numbered SQL files** run in order, each **once**: a table records what ran, with a **checksum** that notices a file edited after it ran.
-- **A lock on the server** (PostgreSQL's advisory lock, MySQL's `GET_LOCK`), so ten servers starting at the same moment run each migration once, not ten times.
+- **A lock on the server** (PostgreSQL's advisory lock, MySQL's `GET_LOCK`, SQLite's write lock), so ten servers starting at the same moment run each migration once, not ten times.
 - **Each migration in a transaction**, with a way out for the statements that can't run in one (`CREATE INDEX CONCURRENTLY`).
 - **A check** that warns before a change that would lock a busy table: an index without `CONCURRENTLY`, a `NOT NULL` column without a default, a column's type changed, and [eleven more](#the-check).
 - **Every command** of goose and of Laravel's migrations: up, up-by-one, up-to, down, down-to, redo, rollback by batch or by step, reset, refresh, fresh, status, version, create, fix, validate, and pretend to see the SQL without running it.
 - **Safe in production**: the commands that undo migrations refuse to run there without `force`.
 - **Migrations in the program** (no files to ship) and **migrations in BinX** (for changes SQL alone can't make).
 - **A whole command line in one call**, for a project's `db.bx`: `binx run db.bx up`.
-- Tested against **PostgreSQL 14, 15, 16, 17 and 18**, **MySQL 8.0, 8.4 and 9** and **MariaDB 10.6, 10.11, 11.4 and 11.8**, with every line of the package run by the tests.
+- Tested against **PostgreSQL 14, 15, 16, 17 and 18**, **MySQL 8.0, 8.4 and 9** and **MariaDB 10.6, 10.11, 11.4 and 11.8**, and SQLite (built into BinX), with every line of the package run by the tests.
 
 An example that uses most of it: [examples/cities.bx](examples/cities.bx), and the command a project keeps beside its migrations: [examples/db.bx](examples/db.bx).
 
@@ -68,15 +68,16 @@ An example that uses most of it: [examples/cities.bx](examples/cities.bx), and t
 
 ## Connecting
 
-A `migrate.Db` is a connection of the [postgres](https://github.com/binx-packages/postgres) or [mysql](https://github.com/binx-packages/mysql) package:
+A `migrate.Db` is a connection of the [postgres](https://github.com/binx-packages/postgres) or [mysql](https://github.com/binx-packages/mysql) package, or of BinX's own [`sqlite`](https://binx-lang.org/docs/sqlite) module:
 
 | Function | Gives |
 |---|---|
-| `migrate.connect(url) -> migrate.Db!` | A connection, by the address's scheme: `postgres://` or `postgresql://`, `mysql://` or `mariadb://`. Every setting of those packages works in the address (TLS, time limits, `search_path`...). |
+| `migrate.connect(url) -> migrate.Db!` | A connection, by the address's scheme: `postgres://` or `postgresql://`, `mysql://` or `mariadb://`, or `sqlite:` followed by the file (`sqlite:shop.db`, `sqlite:/var/lib/shop.db?busy_timeout=10000`). Every setting of those works in the address (TLS, time limits, `search_path`, SQLite's `mode` and `journal_mode`...). |
 | `migrate.Postgres(conn)` | One you already have: `migrate.Postgres(postgres.pool(url, 4)?)`. |
 | `migrate.Mysql(conn)` | The same for MySQL and MariaDB. |
+| `migrate.Sqlite(conn)` | The same for SQLite: `migrate.Sqlite(sqlite.open("shop.db")?)`. |
 
-For those two, add the package you pass to your `binx.json` too (`binx add github.com/binx-packages/postgres`), to import it.
+For PostgreSQL and MySQL, add the package you pass to your `binx.json` too (`binx add github.com/binx-packages/postgres`), to import it.
 
 A pool works too: for a run, one of its connections is borrowed, since the lock belongs to one session, and given back at the end.
 
@@ -85,10 +86,10 @@ A pool works too: for a run, one of its connections is borrowed, since the lock 
 | Method | Gives |
 |---|---|
 | `db.run(sql) -> Int!` | Runs SQL without values: one statement, or several separated by `;`. |
-| `db.exec(sql, values) -> Int!` | Runs one statement with values (`$1` on PostgreSQL, `?` on MySQL: `db.dialect().param(1)` writes the right one). How many rows it changed. |
+| `db.exec(sql, values) -> Int!` | Runs one statement with values (`$1` on PostgreSQL, `?` on MySQL and SQLite: `db.dialect().param(1)` writes the right one). How many rows it changed. |
 | `db.rows(sql, values) -> List[List[String?]]!` | The rows, each a list of its columns as text, `none` for NULL. |
 | `db.value(sql, values) -> String!` | The first column of the first row ("" for none or NULL). |
-| `db.dialect()` | `migrate.PostgreSQL` or `migrate.MySQL`. |
+| `db.dialect()` | `migrate.PostgreSQL`, `migrate.MySQL` or `migrate.SQLite`. |
 | `db.close()` | Closes it. |
 
 ## Migration files
@@ -106,7 +107,7 @@ Inside a file, **directives** are comment lines starting with `-- migrate:` (in 
 | `-- migrate: up` | The SQL that applies it, until the next section. **Required**, once. |
 | `-- migrate: down` | The SQL that undoes it. Without it, the migration [can't be rolled back](#failures); with an empty one, rolling back runs nothing. |
 | `-- migrate: no transaction` | Run it [outside a transaction](#transactions), anywhere in the file. |
-| `-- migrate: begin` ... `-- migrate: end` | One statement that contains `;` the splitter can't see through, like a MySQL procedure or trigger. |
+| `-- migrate: begin` ... `-- migrate: end` | One statement that contains `;` the splitter can't see through, like a MySQL procedure. (A trigger's `BEGIN ... END` body needs none: it's kept whole.) |
 | `-- migrate: allow <rules>` | Silence [the check](#the-check)'s rules, by name, for this file: `-- migrate: allow drop-column, rename`, or `allow all`. |
 
 Anything before `-- migrate: up` other than comments is a mistake, and so is an unknown directive or rule: each says its file and line.
@@ -273,12 +274,13 @@ Every command that changes something takes a lock on the server first, and holds
 
 - **PostgreSQL:** `pg_try_advisory_lock`, with a key made from the schema and the migrations table's names. Advisory locks belong to a database, so two schemas or two databases never wait for each other.
 - **MySQL and MariaDB:** `GET_LOCK`, named after the database and the table (`GET_LOCK` names are shared by the whole server).
-- Both belong to the connection: if the process dies, the server lets go of the lock by itself. The table is created under the lock too, so two servers never race to create it.
+- **SQLite:** the database's write lock: the whole run is one `begin immediate` transaction, and each migration a savepoint in it. Other programs keep reading meanwhile (in WAL mode, the default of `sqlite.open`); writers wait.
+- They belong to the connection: if the process dies, the server lets go of the lock by itself. The table is created under the lock too, so two servers never race to create it.
 - A server that finds the lock taken says `migrate: waiting for another server's migrations to finish`, tries again every 100 ms, and gives up after `with_lock_wait` with `Unavailable`.
 
 ## Transactions
 
-Each migration runs in a transaction, with its row in the migrations table: on PostgreSQL, a migration either happens entirely and is recorded, or doesn't happen at all.
+Each migration runs in a transaction, with its row in the migrations table: on PostgreSQL and SQLite, a migration either happens entirely and is recorded, or doesn't happen at all. (On SQLite it's a savepoint inside the run's transaction: the migrations before a failing one stay applied.)
 
 **MySQL and MariaDB can't undo schema changes:** each `CREATE`, `ALTER` or `DROP` is committed at once (Laravel and goose live with the same). A migration that fails halfway leaves the statements before it done, unrecorded, and the failure says so: `(statements 1 to 2 stay done: MySQL commits each schema change at once)`. Keep each MySQL migration to one schema change, so a failure leaves nothing to clean up. Changes to rows are still undone.
 
@@ -477,15 +479,17 @@ Moving from goose or Laravel: keep their table, and fill this one once with the 
 
 ## Databases
 
-Everything that differs between databases lives in one place: the `migrate.Dialect` enum at the top of [migrate.bx](migrate.bx) (placeholders, quoting, the lock, the migrations table, what `fresh` drops, and whether a transaction can undo a schema change), plus a case of `migrate.Db`. SQLite comes next, as BinX's `import sqlite`, which has the same calls (`query`, `one`, `exec`, `insert`, `run`, `transaction`): one more case in each, and the compiler lists every place still missing it.
+Everything that differs between databases lives in one place: the `migrate.Dialect` enum at the top of [migrate.bx](migrate.bx) (placeholders, quoting, the lock, the migrations table, what `fresh` drops, and whether a transaction can undo a schema change), plus a case of `migrate.Db`. A new database is one more case in each, and the compiler lists every place still missing it.
 
-| | PostgreSQL | MySQL, MariaDB |
-|---|---|---|
-| Placeholders | `$1`, `$2` | `?` |
-| Lock | `pg_try_advisory_lock`, per database | `GET_LOCK`, named after the database |
-| Schema changes in a transaction | undone on failure | committed one by one |
-| Lock timeout | `lock_timeout` (ms) | `lock_wait_timeout` (seconds) |
-| `fresh` drops | tables, views, materialized views, sequences, types, domains, functions, procedures of the current schema | tables, views, sequences, functions, procedures of the database |
+| | PostgreSQL | MySQL, MariaDB | SQLite |
+|---|---|---|---|
+| Placeholders | `$1`, `$2` | `?` | `?` |
+| Lock | `pg_try_advisory_lock`, per database | `GET_LOCK`, named after the database | the write lock (`begin immediate`) |
+| Schema changes in a transaction | undone on failure | committed one by one | undone on failure |
+| Lock timeout | `lock_timeout` (ms) | `lock_wait_timeout` (seconds) | `busy_timeout` (ms) |
+| `fresh` drops | tables, views, materialized views, sequences, types, domains, functions, procedures of the current schema | tables, views, sequences, functions, procedures of the database | tables, views and triggers |
+
+On SQLite the check's rules about locking busy tables don't apply (one writer at a time, and no concurrent index builds to ask for); the rules about deploys (`not-null-without-default`, `drop-column`, `rename`) do.
 
 ## Compared with goose and Laravel
 
@@ -507,7 +511,7 @@ Everything that differs between databases lives in one place: the `migrate.Diale
 | Statements with `;` inside (blocks) | ✅ | n/a | ✅, and dollar quotes need none |
 | Migrations embedded in the program | ✅ | ❌ | ✅ |
 | Migrations written in the language | ✅ (Go) | ✅ (PHP) | ✅ (BinX) |
-| A lock so two servers never run them twice | ✅ (PostgreSQL only, opt-in) | `--isolated` (needs a cache) | ✅ always, PostgreSQL and MySQL |
+| A lock so two servers never run them twice | ✅ (PostgreSQL only, opt-in) | `--isolated` (needs a cache) | ✅ always, on every database |
 | Each migration in a transaction with its record | ✅ | ✅ | ✅ |
 | Checksums: an edited applied file is reported | ❌ | ❌ | ✅ |
 | A check for changes that lock busy tables | ❌ | ❌ | ✅ |
@@ -515,7 +519,7 @@ Everything that differs between databases lives in one place: the `migrate.Diale
 | Failures say which statement, and keep the database's kind | ❌ | ❌ | ✅ |
 | A command line in one call, for the project's own | ✅ (`goose` binary) | ✅ (`artisan`) | ✅ (`migrate.cli`) |
 | Reads goose's files | ✅ | ❌ | ✅ |
-| SQLite | ✅ | ✅ | next, with `import sqlite` |
+| SQLite | ✅ | ✅ | ✅ |
 | Environment variables in SQL (`ENVSUB`) | ✅ | ❌ | not yet |
 | Running without recording (`-no-versioning`) | ✅ | ❌ | not yet |
 | Schema dump and squash (`schema:dump`) | ❌ | ✅ | not yet |

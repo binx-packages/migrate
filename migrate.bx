@@ -1,6 +1,6 @@
 /*
-  migrate: database migrations for PostgreSQL and MySQL (or MariaDB),
-  written in BinX.
+  migrate: database migrations for PostgreSQL, MySQL (or MariaDB) and
+  SQLite, written in BinX.
 
     import migrate
 
@@ -22,8 +22,9 @@
 
   They run in the order of their versions, each in a transaction, and each
   is recorded in a table (`binx_migrations`), so it runs once. A lock held
-  on the server (PostgreSQL's advisory lock, MySQL's GET_LOCK) makes sure
-  two servers starting at the same moment never run them twice. Before a
+  on the server (PostgreSQL's advisory lock, MySQL's GET_LOCK, SQLite's
+  write lock) makes sure two servers starting at the same moment never run
+  them twice. Before a
   migration runs, a check warns about changes that would lock a busy table.
 
   The file reads top to bottom:
@@ -45,13 +46,14 @@ import env
 import fs
 import mysql
 import postgres
+import sqlite
 import time
 
 // ================================================================ databases
 
 /*
   Every difference between the databases lives in this section: a new one
-  (SQLite, next) is a case in `Dialect`, a case in `Db`, and an answer in
+  is a case in `Dialect`, a case in `Db`, and an answer in
   each method below. The compiler lists every `match` still missing it.
 */
 
@@ -60,11 +62,13 @@ import time
 enum Dialect {
   PostgreSQL
   MySQL
+  SQLite
 
   fn name(self) -> String {
     match self {
       PostgreSQL -> "PostgreSQL"
       MySQL -> "MySQL"
+      SQLite -> "SQLite"
     }
   }
 
@@ -73,6 +77,7 @@ enum Dialect {
     match self {
       PostgreSQL -> "${n}"
       MySQL -> "?"
+      SQLite -> "?"
     }
   }
 
@@ -81,6 +86,7 @@ enum Dialect {
     match self {
       PostgreSQL -> postgres.identifier(name)
       MySQL -> mysql.identifier(name)
+      SQLite -> "\"" + name.replace("\"", "\"\"") + "\""
     }
   }
 
@@ -91,6 +97,7 @@ enum Dialect {
     match self {
       PostgreSQL -> true
       MySQL -> false
+      SQLite -> true
     }
   }
 
@@ -116,6 +123,15 @@ enum Dialect {
           applied_at datetime(6) not null default current_timestamp(6)
         )
         """
+      SQLite -> """
+        create table if not exists {t} (
+          version integer primary key,
+          name text not null,
+          batch integer not null,
+          checksum text not null,
+          applied_at text not null default (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+        )
+        """
     }
   }
 
@@ -125,6 +141,7 @@ enum Dialect {
     match self {
       PostgreSQL -> "select count(*) as n from information_schema.tables where table_schema = current_schema() and table_name = $1"
       MySQL -> "select count(*) as n from information_schema.tables where table_schema = database() and table_name = ?"
+      SQLite -> "select count(*) as n from sqlite_master where type = 'table' and name = ?"
     }
   }
 
@@ -136,6 +153,7 @@ enum Dialect {
     match self {
       PostgreSQL -> "select version, name, batch, checksum, to_char(applied_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as applied_at from {t} order by version"
       MySQL -> "select version, name, batch, checksum, date_format(applied_at, '%Y-%m-%dT%H:%i:%sZ') as applied_at from {t} order by version"
+      SQLite -> "select version, name, batch, checksum, applied_at from {t} order by version"
     }
   }
 
@@ -157,11 +175,16 @@ enum Dialect {
     the first 8 bytes of an MD5 of the schema and table names. MySQL's
     GET_LOCK names are shared by the whole server, so the database's name
     goes in too, hashed to fit MySQL's 64 characters.
+
+    SQLite has no such locks: its lock is the database's write lock. The
+    whole run is one `begin immediate` transaction (see `lock`), and each
+    migration a savepoint inside it.
   */
   fn try_lock(self) -> String {
     match self {
       PostgreSQL -> "select pg_try_advisory_lock({PG_KEY}) as v"
       MySQL -> "select get_lock({MY_KEY}, 0) as v"
+      SQLite -> "begin immediate"
     }
   }
 
@@ -169,6 +192,7 @@ enum Dialect {
     match self {
       PostgreSQL -> "select pg_advisory_unlock({PG_KEY}) as v"
       MySQL -> "select release_lock({MY_KEY}) as v"
+      SQLite -> "commit"
     }
   }
 
@@ -178,6 +202,7 @@ enum Dialect {
     match self {
       PostgreSQL -> "set lock_timeout = {ms}"
       MySQL -> "set session lock_wait_timeout = {(ms + 999) / 1000}"
+      SQLite -> "pragma busy_timeout = {ms}"
     }
   }
 
@@ -185,6 +210,7 @@ enum Dialect {
     match self {
       PostgreSQL -> "reset lock_timeout"
       MySQL -> "set session lock_wait_timeout = default"
+      SQLite -> "pragma busy_timeout = 5000"
     }
   }
 
@@ -224,15 +250,23 @@ enum Dialect {
           from information_schema.routines where routine_schema = database()
         ) as drops order by o, v
         """
+      SQLite -> """
+        select 'drop ' || type || ' if exists "' || replace(name, '"', '""') || '"' as v
+        from sqlite_master
+        where type in ('view', 'trigger', 'table') and name not like 'sqlite_%'
+        order by case type when 'trigger' then 1 when 'view' then 2 else 3 end, name
+        """
     }
   }
 
   // Around the drops: MySQL refuses to drop a table another one points to,
-  // unless foreign keys are off for the session.
+  // unless foreign keys are off for the session. SQLite checks them at the
+  // end of the transaction instead, when nothing is left to point to.
   fn before_drops(self) -> List[String] {
     match self {
       PostgreSQL -> []
       MySQL -> ["set foreign_key_checks = 0"]
+      SQLite -> ["pragma defer_foreign_keys = on"]
     }
   }
 
@@ -240,6 +274,7 @@ enum Dialect {
     match self {
       PostgreSQL -> []
       MySQL -> ["set foreign_key_checks = 1"]
+      SQLite -> []
     }
   }
 }
@@ -251,16 +286,19 @@ let MY_KEY = "concat('binx_migrate:', left(sha2(concat(database(), '.', ?), 256)
 //
 //   migrate.Postgres(postgres.connect(url)?)
 //   migrate.Mysql(mysql.pool(url, 4)?)
+//   migrate.Sqlite(sqlite.open("shop.db")?)
 //
 // A migration written in BinX (see `code`) gets one, to run its SQL.
 enum Db {
   Postgres(conn: postgres.Conn)
   Mysql(conn: mysql.Conn)
+  Sqlite(conn: sqlite.Conn)
 
   fn dialect(self) -> Dialect {
     match self {
       Postgres(_) -> PostgreSQL
       Mysql(_) -> MySQL
+      Sqlite(_) -> SQLite
     }
   }
 
@@ -269,15 +307,17 @@ enum Db {
     match self {
       Postgres(c) -> c.run(sql)
       Mysql(c) -> c.run(sql)
+      Sqlite(c) -> c.run(sql)
     }
   }
 
   // Runs one statement with its values ($1, $2... on PostgreSQL, ? on
-  // MySQL), and gives how many rows it changed.
+  // MySQL and SQLite), and gives how many rows it changed.
   fn exec(self, sql: String, values: List[String?]) -> Int! {
     match self {
       Postgres(c) -> c.exec(sql, values)
       Mysql(c) -> c.exec(sql, values)
+      Sqlite(c) -> c.exec(sql, values)
     }
   }
 
@@ -297,6 +337,15 @@ enum Db {
         }
       }
       Mysql(c) -> {
+        for row in c.query(sql, values) {
+          var cells: List[String?] = []
+          for name in row.columns_of() {
+            cells.push(row.string(name))
+          }
+          out.push(cells)
+        }
+      }
+      Sqlite(c) -> {
         for row in c.query(sql, values) {
           var cells: List[String?] = []
           for name in row.columns_of() {
@@ -332,6 +381,10 @@ enum Db {
         ok(one) -> Session(Mysql(one), true)
         err(e) -> pinned_itself(self, e)
       }
+      Sqlite(c) -> match c.acquire() {
+        ok(one) -> Session(Sqlite(one), true)
+        err(e) -> pinned_itself(self, e)
+      }
     }
   }
 
@@ -339,6 +392,7 @@ enum Db {
     match self {
       Postgres(c) -> c.close()
       Mysql(c) -> c.close()
+      Sqlite(c) -> c.close()
     }
   }
 }
@@ -367,8 +421,12 @@ private fn pinned_itself(db: Db, e: Error) -> Session! {
   Session(db, false)
 }
 
-// Connects by the address's scheme: postgres:// or postgresql:// with the
-// postgres package, mysql:// or mariadb:// with the mysql package.
+/*
+  Connects by the address's scheme: postgres:// or postgresql:// with the
+  postgres package, mysql:// or mariadb:// with the mysql package, and
+  sqlite: with BinX's sqlite module (the rest is the file, with its
+  settings: `sqlite:shop.db`, `sqlite:/var/lib/shop.db?busy_timeout=10000`).
+*/
 fn connect(url: String) -> Db! {
   if url.starts_with("postgres://") or url.starts_with("postgresql://") {
     return Postgres(postgres.connect(url)?)
@@ -376,8 +434,12 @@ fn connect(url: String) -> Db! {
   if url.starts_with("mysql://") or url.starts_with("mariadb://") {
     return Mysql(mysql.connect(url)?)
   }
+  if url.starts_with("sqlite:") {
+    let path = if url.starts_with("sqlite://") { url.slice(9, url.len()) } else { url.slice(7, url.len()) }
+    return Sqlite(sqlite.open(path)?)
+  }
 
-  Invalid("migrate: the address starts with postgres://, postgresql://, mysql:// or mariadb:// (set DATABASE_URL), not \"{before(url, "://")}\"")
+  Invalid("migrate: the address starts with postgres://, postgresql://, mysql://, mariadb:// or sqlite: (set DATABASE_URL), not \"{before(url, "://")}\"")
 }
 
 // ================================================================ migrations
@@ -415,19 +477,33 @@ type Migration {
   // The check's rules this migration allows (`-- migrate: allow ...`).
   allowed: List[String]
 
-  // Its up statements ([] for one written in BinX).
+  // Its up statements ([] for one written in BinX), as written: ${NAME}
+  // under `envsub on` is expanded only when it runs.
   fn up_statements(self) -> List[String] {
     match self.body {
-      Sql(up, _) -> up
+      Sql(up, _) -> unmarked(up)
       Code(_, _) -> []
     }
   }
 
   fn down_statements(self) -> List[String] {
     match self.body {
-      Sql(_, down) -> down
+      Sql(_, down) -> unmarked(down)
       Code(_, _) -> []
     }
+  }
+
+  // The statements one way, with the environment's values in place.
+  fn expanded(self, up: Bool) -> List[String]! {
+    let raw = match self.body {
+      Sql(u, d) -> if up { u } else { d }
+      Code(_, _) -> []
+    }
+    var out: List[String] = []
+    for statement in raw {
+      out.push(expand(statement, self.label)?)
+    }
+    out
   }
 }
 
@@ -550,10 +626,12 @@ private fn version_of(stem: String) -> Int {
     -- migrate: begin            a statement that contains `;` the splitter
     -- migrate: end              can't see through (a MySQL procedure)
     -- migrate: allow <rules>    silence the check's rules, by name
+    -- migrate: envsub on         from here, ${NAME} is the environment
+    -- migrate: envsub off        variable NAME (see `expand`)
 
   goose's own directives (`-- +goose Up`, `Down`, `StatementBegin`,
-  `StatementEnd`, `NO TRANSACTION`) are read the same way, so goose's
-  files work as they are.
+  `StatementEnd`, `NO TRANSACTION`, `ENVSUB ON`, `ENVSUB OFF`) are read
+  the same way, so goose's files work as they are.
 */
 private fn read_text(version: Int, name: String, text: String, path: String) -> Migration! {
   let place = if path == "" { "migration {version}_{name}" } else { "\"{path}\"" }
@@ -566,6 +644,7 @@ private fn read_text(version: Int, name: String, text: String, path: String) -> 
   var seen_down = false
   var transaction = true
   var allowed: List[String] = []
+  var envsub = false
 
   // Plain lines gather in `pending` until a directive closes them; a
   // begin...end block gathers whole in `block`.
@@ -579,15 +658,23 @@ private fn read_text(version: Int, name: String, text: String, path: String) -> 
     let directive = directive_of(line)
 
     if directive == "" {
+      // Under `envsub on`, each ${ is marked, so that only these are
+      // expanded when the migration runs (a ${ elsewhere stays as written).
+      let text = if envsub { line.replace("$\{", ENV_MARK) } else { line }
       if in_block {
-        block.push(line)
+        block.push(text)
       } else if section == "" {
         if not is_comment_or_blank(line) {
           return Invalid("migrate: {place} line {n + 1}: SQL before `-- migrate: up` (every statement goes in the up or the down section)", {"line": "{n + 1}"})
         }
       } else {
-        pending.push(line)
+        pending.push(text)
       }
+      continue
+    }
+
+    if directive == "envsub on" or directive == "envsub off" {
+      envsub = directive == "envsub on"
       continue
     }
 
@@ -665,7 +752,7 @@ private fn read_text(version: Int, name: String, text: String, path: String) -> 
       continue
     }
 
-    return Invalid("migrate: {place} line {n + 1}: unknown directive `{line.trim()}` (up, down, no transaction, begin, end, allow)", {"line": "{n + 1}"})
+    return Invalid("migrate: {place} line {n + 1}: unknown directive `{line.trim()}` (up, down, no transaction, begin, end, allow, envsub on, envsub off)", {"line": "{n + 1}"})
   }
 
   if in_block {
@@ -707,11 +794,106 @@ private fn directive_of(line: String) -> String {
       "statementbegin" -> "begin"
       "statementend" -> "end"
       "no transaction" -> "no transaction"
+      "envsub on" -> "envsub on"
+      "envsub off" -> "envsub off"
       _ -> "unknown"
     }
   }
 
   ""
+}
+
+/*
+  Environment variables in SQL, under `-- migrate: envsub on` (goose's
+  ENVSUB): ${NAME} is the variable NAME, ${NAME:-word} the word when NAME
+  is unset or empty, ${NAME-word} the word when it's unset. An unset NAME
+  with no word is a failure, not an empty string: a migration never runs
+  with a hole in it.
+
+  They're expanded inside one statement after the SQL was split, so a
+  value can't add a statement; but a value is SQL, as written: they're for
+  names and settings the deploy chooses (a schema, a role), never for
+  values from users.
+*/
+let ENV_MARK = "\0\{"
+
+private fn unmarked(statements: List[String]) -> List[String] {
+  var out: List[String] = []
+  for s in statements {
+    out.push(s.replace(ENV_MARK, "$\{"))
+  }
+  out
+}
+
+private fn expand(statement: String, label: String) -> String! {
+  var out: List[String] = []
+  var rest = statement
+
+  while true {
+    let at = match rest.find(ENV_MARK) {
+      some(i) -> i
+      none -> break
+    }
+    out.push(rest.slice(0, at))
+    let after = rest.slice(at + 2, rest.len())
+    let close = match after.find("}") {
+      some(i) -> i
+      none -> return Invalid("migrate: {label}: `$\{` without its `}`")
+    }
+    out.push(variable(after.slice(0, close), label)?)
+    rest = after.slice(close + 1, after.len())
+  }
+
+  out.push(rest)
+  out.join("")
+}
+
+// The value of one ${...}: NAME, NAME:-word or NAME-word.
+private fn variable(inside: String, label: String) -> String! {
+  var name = inside
+  var word: String? = none
+  var empty_too = false
+
+  match inside.find("-") {
+    some(i) -> {
+      empty_too = i > 0 and inside.byte(i - 1) == 58
+      name = inside.slice(0, if empty_too { i - 1 } else { i })
+      word = inside.slice(i + 1, inside.len())
+    }
+    none -> {}
+  }
+
+  if not is_variable_name(name) {
+    return Invalid("migrate: {label}: `$\{{inside}}` isn't a variable (NAME, NAME:-default or NAME-default, with letters, digits and _)")
+  }
+
+  match env.get(name) {
+    some(v) -> {
+      if v == "" and empty_too {
+        return word ?? ""
+      }
+      v
+    }
+    none -> match word {
+      some(w) -> w
+      none -> Invalid("migrate: {label}: the environment variable {name} isn't set (give a default with $\{{name}:-value})", {"variable": name})
+    }
+  }
+}
+
+private fn is_variable_name(name: String) -> Bool {
+  if name == "" {
+    return false
+  }
+  for i in 0..name.len() {
+    let c = name.byte(i)
+    let letter = c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 95
+    let digit = c >= 48 and c <= 57
+    if not letter and not (digit and i > 0) {
+      return false
+    }
+  }
+  true
 }
 
 // A sum of the text, the same whatever the line endings and the spaces at
@@ -732,7 +914,8 @@ private fn checksum_of(text: String) -> String {
   ('...', with '' or \' inside), a quoted name ("..." or `...`), a
   comment (from -- to the end of the line, or a block comment) or a
   dollar-quoted body ($$...$$ or $fn$...$fn$, as PostgreSQL functions are
-  written). A statement of nothing but comments is dropped; the others
+  written), or the BEGIN ... END body of a trigger (as SQLite and MySQL
+  write them). A statement of nothing but comments is dropped; the others
   keep their comments and layout.
 */
 private fn split_statements(sql: String) -> List[String] {
@@ -754,13 +937,59 @@ private fn split_statements(sql: String) -> List[String] {
 
   for cut in cuts {
     let text = sql.slice(start, cut).trim()
-    if tokens(text).len() > 0 {
+    let words = tokens(text)
+    if inside_trigger_body(words) and cut < sql.len() {
+      // This `;` ends a statement of the trigger's body, not the trigger.
+      continue
+    }
+    if words.len() > 0 {
       out.push(text)
     }
     start = cut + 1
   }
 
   out
+}
+
+/*
+  Whether `words` (a statement so far) is a trigger whose BEGIN hasn't met
+  its END yet. CASE ... END inside counts too; MySQL's END IF, END WHILE,
+  END LOOP and END REPEAT close blocks that didn't count.
+*/
+private fn inside_trigger_body(words: List[String]) -> Bool {
+  if words.len() < 3 or words[0] != "create" {
+    return false
+  }
+  // "trigger" among the first words, before any parenthesis: create
+  // [temp] [or replace] [definer = someone] trigger.
+  var trigger = false
+  for i in 1..words.len() {
+    if i > 6 or words[i] == "(" {
+      break
+    }
+    if words[i] == "trigger" {
+      trigger = true
+    }
+  }
+  if not trigger {
+    return false
+  }
+
+  var depth = 0
+  var opened = false
+  for i in 0..words.len() {
+    let w = words[i]
+    let after = if i + 1 < words.len() { words[i + 1] } else { "" }
+    if w == "begin" {
+      depth += 1
+      opened = true
+    } else if w == "case" and opened {
+      depth += 1
+    } else if w == "end" and not has_text(["if", "while", "loop", "repeat"], after) {
+      depth -= 1
+    }
+  }
+  opened and depth > 0
 }
 
 // What a stretch of SQL is: code, a string (or dollar-quoted body), a
@@ -1053,7 +1282,7 @@ private fn action_findings(pg: Bool, a: String) -> List[Finding] {
   if a.starts_with(" add ") and not starts_with_any(a, [" add constraint ", " add index ", " add key ", " add unique ", " add primary ", " add foreign ", " add check ", " add fulltext ", " add spatial ", " add partition "]) {
     let filled = a.contains(" default ") or contains_any(a, [" generated ", " serial ", " bigserial ", " smallserial ", " auto_increment "])
     if a.contains(" not null ") and not filled {
-      out.push(Finding("not-null-without-default", "a NOT NULL column without a DEFAULT: PostgreSQL refuses it on a table with rows, and MySQL fills them with 0 or ''. Give it a default, or add it nullable, fill it, then make it NOT NULL"))
+      out.push(Finding("not-null-without-default", "a NOT NULL column without a DEFAULT: PostgreSQL refuses it on a table with rows, SQLite always, and MySQL fills them with 0 or ''. Give it a default, or add it nullable, fill it, then make it NOT NULL"))
     }
     if pg and a.contains(" default ") and contains_any(a, [" random ( ", " clock_timestamp ( ", " gen_random_uuid ( ", " uuid_generate_v1 ( ", " uuid_generate_v4 ( ", " timeofday ( ", " nextval ( "]) {
       out.push(Finding("volatile-default", "a default that changes on every row (random, clock_timestamp, a uuid, nextval) rewrites the whole table while blocking it: add the column without it, then fill it in batches"))
@@ -1156,10 +1385,29 @@ private fn index_table(words: List[String]) -> String {
   ""
 }
 
+// Whether the lock was taken now. On SQLite, the write lock held by
+// another program (Conflict, once busy_timeout has passed) means not yet.
+private fn took_lock(db: Db, d: Dialect, table: String) -> Bool! {
+  match d {
+    SQLite -> match db.run(d.try_lock()) {
+      ok(_) -> true
+      err(e) -> match e.kind {
+        Conflict -> false
+        _ -> return e
+      }
+    }
+    _ -> {
+      let got = db.value(d.try_lock(), [table])?
+      got == "t" or got == "1"
+    }
+  }
+}
+
 private fn is_postgres(dialect: Dialect) -> Bool {
   match dialect {
     PostgreSQL -> true
     MySQL -> false
+    SQLite -> false
   }
 }
 
@@ -1249,6 +1497,7 @@ type Migrator {
   lock_wait: Int
   lock_timeout: Int
   env_name: String
+  unrecorded: Bool
 
   // --------------------------------------------------------- settings
 
@@ -1300,6 +1549,20 @@ type Migrator {
   fn strict(self) -> Migrator {
     var m = self
     m.strict_check = true
+    m
+  }
+
+  /*
+    Run migrations without reading or writing the record (goose's
+    -no-versioning): up applies every migration, down undoes the last, and
+    nothing remembers it. For SQL that's meant to run again (seed data on
+    a test database), never for the schema. The lock is still taken. Only
+    up, up-by-one, up-to, down, down-to and redo: the others need the
+    record.
+  */
+  fn without_recording(self) -> Migrator {
+    var m = self
+    m.unrecorded = true
     m
   }
 
@@ -1469,8 +1732,12 @@ type Migrator {
       return Forbidden("migrate: `{command}` undoes migrations, and this is production ({self.env_name}): run it with force() (--force) if you mean it, or pretend() (--pretend) to see what it would do")
     }
 
+    if self.unrecorded and not has_text(["up", "up-by-one", "up-to", "down", "down-to", "redo"], command) {
+      return Invalid("migrate: `{command}` reads the record of applied migrations, which without_recording() (--no-versioning) skips")
+    }
+
     if self.pretending {
-      return self.carry_out(self.db, steps, self.read_if_there(self.db))
+      return self.carry_out(self.db, steps, self.known(self.db, command)?)
     }
 
     let session = self.db.pin()
@@ -1480,7 +1747,7 @@ type Migrator {
       return e
     }
 
-    let done = self.locked(db, steps) catch e {
+    let done = self.locked(db, steps, command) catch e {
       self.finish(session)
       return e
     }
@@ -1489,13 +1756,31 @@ type Migrator {
     done
   }
 
-  private fn locked(self, db: Db, steps: List[Action]) -> List[Done]! {
+  private fn locked(self, db: Db, steps: List[Action], command: String) -> List[Done]! {
     if self.lock_timeout > 0 {
       db.run(db.dialect().set_lock_timeout(self.lock_timeout))
     }
 
-    db.run(db.dialect().create_table(self.table))
-    self.carry_out(db, steps, self.read_applied(db))
+    if not self.unrecorded {
+      db.run(db.dialect().create_table(self.table))
+    }
+    self.carry_out(db, steps, self.known(db, command)?)
+  }
+
+  // What's applied: the record; without recording, nothing (to go up) or
+  // everything (to go down).
+  private fn known(self, db: Db, command: String) -> List[Applied]! {
+    if not self.unrecorded {
+      return if self.pretending { self.read_if_there(db)? } else { self.read_applied(db)? }
+    }
+
+    var out: List[Applied] = []
+    if has_text(["down", "down-to", "redo"], command) {
+      for m in self.migrations {
+        out.push(Applied(m.version, m.name, 1, m.checksum, ""))
+      }
+    }
+    out
   }
 
   // Puts the connection back as it was: the server's lock timeout, the
@@ -1507,19 +1792,23 @@ type Migrator {
     if self.lock_timeout > 0 {
       db.run(db.dialect().reset_lock_timeout()) catch ignored {}
     }
-    db.value(db.dialect().unlock(), [self.table]) catch ignored {}
+    let d = db.dialect()
+    match d {
+      SQLite -> db.run(d.unlock()) catch ignored {}
+      _ -> db.value(d.unlock(), [self.table]) catch ignored {}
+    }
     session.unpin()
   }
 
-  // Takes the lock, trying again until `lock_wait` runs out.
+  // Takes the lock, trying again until `lock_wait` runs out. SQLite also
+  // waits inside each try, up to the connection's busy_timeout.
   private fn lock(self, db: Db) -> ! {
     let d = db.dialect()
     let deadline = time.now_ms() + self.lock_wait
     var told = false
 
     while true {
-      let got = db.value(d.try_lock(), [self.table])
-      if got == "t" or got == "1" {
+      if took_lock(db, d, self.table)? {
         return
       }
 
@@ -1711,7 +2000,7 @@ type Migrator {
   private fn step(self, db: Db, move: Move, batch: Int) -> Done! {
     let m = move.migration
     let direction = if move.up { "up" } else { "down" }
-    let statements = if move.up { m.up_statements() } else { m.down_statements() }
+    let statements = m.expanded(move.up)?
 
     if self.pretending {
       if not self.silent {
@@ -1722,19 +2011,29 @@ type Migrator {
 
     let started = time.now_ms()
 
+    // On SQLite the whole run is already one transaction (its lock): each
+    // migration is a savepoint in it.
+    let lite = match db.dialect() {
+      SQLite -> true
+      _ -> false
+    }
+    let begin = if lite { "savepoint binx_migration" } else { "begin" }
+    let undo = if lite { "rollback to binx_migration; release binx_migration" } else { "rollback" }
+    let keep = if lite { "release binx_migration" } else { "commit" }
+
     if m.transaction {
-      db.run("begin")
+      db.run(begin)
     }
 
     self.change(db, move, statements, batch) catch e {
       if m.transaction {
-        db.run("rollback") catch ignored {}
+        db.run(undo) catch ignored {}
       }
       return e
     }
 
     if m.transaction {
-      db.run("commit")
+      db.run(keep)
     }
 
     let ms = time.now_ms() - started
@@ -1766,6 +2065,10 @@ type Migrator {
           return out
         }
       }
+    }
+
+    if self.unrecorded {
+      return
     }
 
     let d = db.dialect()
@@ -1825,7 +2128,7 @@ type Migrator {
 // share a version.
 fn new(db: Db, migrations: List[Migration]) -> Migrator! {
   let env_name = env.get("APP_ENV") ?? env.get("BINX_ENV") ?? ""
-  Migrator(db, ordered(migrations), "binx_migrations", false, false, false, false, false, false, 600_000, 0, env_name)
+  Migrator(db, ordered(migrations), "binx_migrations", false, false, false, false, false, false, 600_000, 0, env_name, false)
 }
 
 // What pretend prints for one migration.
@@ -2145,6 +2448,7 @@ let USAGE = """
     --allow-changed        go on when an applied migration's file was edited
     --strict               refuse migrations the check warns about
     --quiet                print nothing but failures
+    --no-versioning        run without reading or writing the record (seed data)
     --table <name>         the migrations table (binx_migrations)
     --lock-wait <ms>       how long to wait for another server's migrations
     --lock-timeout <ms>    how long a schema change may wait for a table's lock
@@ -2215,7 +2519,7 @@ fn cli(db: Db, dir: String, args: List[String]) -> ! {
   }
 
   for f in flags {
-    if not has_text(["--pretend", "--force", "--allow-out-of-order", "--allow-changed", "--strict", "--quiet", "--sequential", "-s", "--help", "-h"], f) {
+    if not has_text(["--pretend", "--force", "--allow-out-of-order", "--allow-changed", "--strict", "--quiet", "--no-versioning", "--sequential", "-s", "--help", "-h"], f) {
       return Invalid("migrate: unknown option {f}\n{USAGE}")
     }
   }
@@ -2280,6 +2584,9 @@ fn cli(db: Db, dir: String, args: List[String]) -> ! {
   }
   if has_text(flags, "--quiet") {
     m = m.quiet()
+  }
+  if has_text(flags, "--no-versioning") {
+    m = m.without_recording()
   }
 
   let quiet = has_text(flags, "--quiet")
