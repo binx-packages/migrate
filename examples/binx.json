@@ -1,0 +1,6 @@
+{
+  "name": "migrate_examples",
+  "dependencies": {
+    "migrate": ".."
+  }
+}

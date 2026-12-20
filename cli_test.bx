@@ -1,0 +1,185 @@
+// migrate.cli: every command and option, as a project's migrate.bx runs
+// them, against both servers. Run with ./test.sh.
+
+import fs
+import migrate
+import mysql
+import postgres
+
+let PG = "postgres://postgres:secret@127.0.0.1:57432/shop?sslmode=disable"
+let MY = "mysql://root:secret@127.0.0.1:57406/shop?ssl_mode=disable&allow_public_key_retrieval=yes"
+
+fn places(name: String) -> List[String]! {
+  let pg = postgres.connect(PG)
+  pg.run("drop schema if exists {name} cascade; create schema {name}")
+  pg.close()
+
+  let my = mysql.connect(MY)
+  my.run("drop database if exists {name}")
+  my.run("create database {name}")
+  my.close()
+
+  [
+    "{PG}&search_path={name}",
+    "mysql://root:secret@127.0.0.1:57406/{name}?ssl_mode=disable&allow_public_key_retrieval=yes",
+  ]
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+// What a command line gave: "ok", or the failure's kind and message.
+fn run(db: migrate.Db, dir: String, line: String) -> String {
+  let args = if line == "" { [] } else { line.split(" ") }
+
+  match migrate.cli(db, dir, args) {
+    ok -> "ok"
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+fn version(db: migrate.Db) -> Int! {
+  migrate.new(db, [])?.version()
+}
+
+// Writes what a migration made by `create` holds.
+fn fill(path: String, up: String, down: String) -> ! {
+  fs.write(path, "-- migrate: up\n{up}\n\n-- migrate: down\n{down}\n")
+}
+
+// ------------------------------------------------------------ files
+
+fn test_making_and_reading_files() -> ! {
+  for url in places("t_cli_files") {
+    let db = migrate.connect(url)
+    let dir = ".tmp-cli-files-{db.dialect().name()}"
+    if fs.exists(dir) {
+      fs.remove_all(dir)
+    }
+
+    assert_eq(run(db, dir, "create"), "Invalid: migrate: create needs a name: migrate create add_population")
+    assert_eq(run(db, dir, "create --sequential create_cities"), "ok")
+    fill("{dir}/0001_create_cities.sql", "create table cities (name varchar(100) primary key, population int);", "drop table cities;")
+
+    assert_eq(run(db, dir, "create add_province"), "ok")
+    assert_eq(run(db, dir, "fix"), "ok")
+    fill("{dir}/0002_add_province.sql", "alter table cities add column province varchar(2) default 'QC';", "alter table cities drop column province;")
+    assert_eq(run(db, dir, "fix"), "ok")
+
+    assert_eq(run(db, dir, "create -s seed"), "ok")
+    fill("{dir}/0003_seed.sql", "insert into cities (name, population) values ('Montreal', 1762949), ('Laval', 438366);", "delete from cities;")
+
+    assert_eq(run(db, dir, "validate"), "ok")
+    assert_eq(migrate.files(dir).len(), 3)
+
+    fs.remove_all(dir)
+    assert_eq(run(db, dir, "validate"), "NotFound: migrate: no folder \"{dir}\" (create it, or make a first migration with `create`)")
+
+    db.close()
+  }
+}
+
+// ------------------------------------------------------------ commands
+
+fn test_every_command() -> ! {
+  for url in places("t_cli") {
+    let db = migrate.connect(url)
+    let dir = ".tmp-cli-{db.dialect().name()}"
+    if fs.exists(dir) {
+      fs.remove_all(dir)
+    }
+    fs.make_dir(dir)
+    fill("{dir}/0001_create_cities.sql", "create table cities (name varchar(100) primary key, population int);", "drop table cities;")
+    fill("{dir}/0002_add_province.sql", "alter table cities add column province varchar(2) default 'QC';", "alter table cities drop column province;")
+    fill("{dir}/0003_seed.sql", "insert into cities (name, population) values ('Montreal', 1762949), ('Laval', 438366);", "delete from cities;")
+
+    assert_eq(run(db, dir, "status"), "ok")
+    assert_eq(run(db, dir, "install"), "ok")
+    assert_eq(run(db, dir, "install --quiet"), "ok")
+    assert_eq(run(db, dir, "up --pretend"), "ok")
+    assert_eq(version(db), 0)
+
+    assert_eq(run(db, dir, "up-by-one"), "ok")
+    assert_eq(version(db), 1)
+    assert_eq(run(db, dir, "up-to 2"), "ok")
+    assert_eq(version(db), 2)
+    assert_eq(run(db, dir, "migrate --lock-wait=5000 --lock-timeout 2000"), "ok")
+    assert_eq(version(db), 3)
+    assert_eq(run(db, dir, "up"), "ok")
+    assert_eq(run(db, dir, "up --quiet"), "ok")
+    assert_eq(run(db, dir, "version"), "ok")
+    assert_eq(run(db, dir, "status"), "ok")
+
+    assert_eq(run(db, dir, "down"), "ok")
+    assert_eq(version(db), 2)
+    assert_eq(run(db, dir, "down-to 0"), "ok")
+    assert_eq(version(db), 0)
+    assert_eq(run(db, dir, "down"), "ok")
+
+    assert_eq(run(db, dir, "up"), "ok")
+    assert_eq(run(db, dir, "redo"), "ok")
+    assert_eq(run(db, dir, "rollback --step=2"), "ok")
+    assert_eq(version(db), 1)
+    assert_eq(run(db, dir, "up"), "ok")
+    assert_eq(run(db, dir, "rollback"), "ok")
+    assert_eq(version(db), 1)
+    assert_eq(run(db, dir, "refresh --step 1"), "ok")
+    assert_eq(version(db), 3)
+    assert_eq(run(db, dir, "refresh"), "ok")
+    assert_eq(run(db, dir, "reset"), "ok")
+    assert_eq(version(db), 0)
+    assert_eq(run(db, dir, "fresh --force"), "ok")
+    assert_eq(version(db), 3)
+
+    // Another table, and the options that loosen the rules.
+    assert_eq(run(db, dir, "up --pretend --table other_migrations --allow-out-of-order --allow-changed"), "ok")
+    assert_eq(migrate.new(db, [])?.with_table("other_migrations").version(), 0)
+
+    // The check: nothing pending, then one risky migration.
+    assert_eq(run(db, dir, "lint"), "ok")
+    fill("{dir}/0004_drop_province.sql", "alter table cities drop column province;", "alter table cities add column province varchar(2);")
+    assert_eq(run(db, dir, "lint"), "ok")
+    assert_eq(run(db, dir, "up --strict").starts_with("Invalid: migrate: the check found 1 problem(s)"), true)
+    assert_eq(version(db), 3)
+
+    fs.remove_all(dir)
+    db.close()
+  }
+}
+
+// ------------------------------------------------------------ mistakes
+
+fn test_help_and_mistakes() -> ! {
+  let db = migrate.connect(PG)
+  let dir = ".tmp-cli-mistakes"
+
+  assert_eq(run(db, dir, ""), "ok")
+  assert_eq(run(db, dir, "help"), "ok")
+  assert_eq(run(db, dir, "up --help"), "ok")
+  assert_eq(run(db, dir, "-h"), "ok")
+
+  assert(run(db, dir, "sideways").starts_with("Invalid: migrate: unknown command \"sideways\"\nusage: migrate <command> [options]"))
+  assert(run(db, dir, "up --fast").starts_with("Invalid: migrate: unknown option --fast\n"))
+  assert(run(db, dir, "up --table").starts_with("Invalid: migrate: --table needs a value\n"))
+  assert_eq(run(db, dir, "rollback --step x"), "Invalid: migrate: --step takes a number, not \"x\"")
+  assert_eq(run(db, dir, "up --lock-wait=-5"), "Invalid: migrate: --lock-wait takes a number of 0 or more, not -5")
+
+  // A folder with a migration, for the commands that read it.
+  fs.make_dir(dir)
+  fill("{dir}/0001_x.sql", "select 1;", "select 1;")
+  assert_eq(run(db, dir, "up-to"), "Invalid: migrate: up-to needs a version: migrate up-to 3")
+  assert_eq(run(db, dir, "down-to x"), "Invalid: migrate: down-to takes a number, not \"x\"")
+  assert_eq(run(db, dir, "fix"), "ok")
+  fs.remove_all(dir)
+
+  db.close()
+}

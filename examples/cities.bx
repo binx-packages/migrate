@@ -1,0 +1,87 @@
+// Quebec's cities, migrated: the SQL files in migrations/ plus one
+// migration written in BinX, applied, shown, checked, rolled back and
+// applied again. The same program runs on PostgreSQL and on MySQL.
+//
+//   cd examples && DATABASE_URL=postgres://user:password@localhost:5432/shop binx run cities.bx
+//   cd examples && DATABASE_URL=mysql://user:password@localhost:3306/shop binx run cities.bx
+
+import env
+import migrate
+
+fn main() {
+  let url = env.get("DATABASE_URL") ?? "postgres://postgres@localhost:5432/postgres"
+
+  match tour(url) {
+    ok -> print("done")
+    err(e) -> print(e.message)
+  }
+}
+
+fn tour(url: String) -> ! {
+  let db = migrate.connect(url)
+  print("{db.dialect().name()}")
+
+  // ------------------------------------------------ the migrations
+
+  // The files, then one written in BinX: its values travel apart from the
+  // SQL, with the database's own placeholders.
+  var list = migrate.files("migrations")
+  list.push(migrate.code(4, "add_trois_rivieres", add_city, remove_city))
+
+  let m = migrate.new(db, list)?.environment("development")
+
+  // Start from nothing, so the tour runs the same every time.
+  m.quiet().reset()
+
+  // ------------------------------------------------ up
+
+  // What would run, without running it.
+  print("pretend: {m.quiet().pretend().up().len()} migrations would run")
+
+  // Each one in its transaction, recorded, under a lock that keeps two
+  // servers starting together from running them twice.
+  m.up()
+  print(migrate.status_table(m.status()))
+
+  for row in db.rows("select name, region, population from cities order by population desc limit 3", []) {
+    print("{row[0] ?? "?"} ({row[1] ?? "?"}): {row[2] ?? "?"} people")
+  }
+
+  // ------------------------------------------------ the check
+
+  // A change that would block a busy table, caught before it runs.
+  let risky = migrate.inline(5, "add_mayor", """
+    -- migrate: up
+    alter table cities add column mayor varchar(100) not null;
+
+    -- migrate: down
+    alter table cities drop column mayor;
+    """)
+  for w in migrate.lint([risky], db.dialect()) {
+    print("check: {w.label}: [{w.rule}]")
+  }
+
+  // ------------------------------------------------ back and forth
+
+  // Laravel's rollback undoes the last batch: here, all four at once.
+  print("rollback: {m.quiet().rollback().len()} migrations undone, version {m.version()}")
+
+  // goose's up-by-one, up-to and down, one step at a time. The tour ends
+  // with the files' three applied, as `binx run db.bx status` shows.
+  m.quiet().up_by_one()
+  m.quiet().up_to(3)
+  m.quiet().up()
+  m.quiet().down()
+  print("version {m.version()}")
+
+  db.close()
+}
+
+fn add_city(db: migrate.Db) -> ! {
+  let p = db.dialect()
+  db.exec("insert into cities (name, population, region) values ({p.param(1)}, {p.param(2)}, {p.param(3)})", ["Trois-Rivieres", "139163", "Mauricie"])
+}
+
+fn remove_city(db: migrate.Db) -> ! {
+  db.exec("delete from cities where name = 'Trois-Rivieres'", [])
+}

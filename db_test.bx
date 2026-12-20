@@ -1,0 +1,741 @@
+// Every command against a real PostgreSQL and a real MySQL (or MariaDB),
+// each test in a schema (PostgreSQL) or database (MySQL) of its own.
+// Run with ./test.sh, which starts both in Docker.
+
+import migrate
+import mysql
+import postgres
+
+let PG = "postgres://postgres:secret@127.0.0.1:57432/shop?sslmode=disable"
+let MY = "mysql://root:secret@127.0.0.1:57406/shop?ssl_mode=disable&allow_public_key_retrieval=yes"
+
+// ------------------------------------------------------------ helpers
+
+// The addresses of an empty place of its own on each server.
+fn places(name: String) -> List[String]! {
+  let pg = postgres.connect(PG)
+  pg.run("drop schema if exists {name} cascade; create schema {name}")
+  pg.close()
+
+  let my = mysql.connect(MY)
+  my.run("drop database if exists {name}")
+  my.run("create database {name}")
+  my.close()
+
+  [
+    "{PG}&search_path={name}",
+    "mysql://root:secret@127.0.0.1:57406/{name}?ssl_mode=disable&allow_public_key_retrieval=yes",
+  ]
+}
+
+fn dbs(name: String) -> List[migrate.Db]! {
+  var out: List[migrate.Db] = []
+  for url in places(name) {
+    out.push(migrate.connect(url))
+  }
+  out
+}
+
+// SQL that differs between the two.
+fn either(db: migrate.Db, pg: String, my: String) -> String {
+  match db.dialect() {
+    PostgreSQL -> pg
+    MySQL -> my
+  }
+}
+
+fn number(db: migrate.Db, sql: String) -> Int! {
+  db.value(sql, []).to_int() ?? -1
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Conflict -> "Conflict"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+// The failure a command gave (a test fails when it gave none).
+fn err_of(r: List[migrate.Done]!) -> Error {
+  match r {
+    ok(_) -> panic("expected a failure")
+    err(e) -> e
+  }
+}
+
+fn err_of_db(r: migrate.Db!) -> Error {
+  match r {
+    ok(_) -> panic("expected a failure")
+    err(e) -> e
+  }
+}
+
+fn failure(r: List[migrate.Done]!) -> String {
+  match r {
+    ok(done) -> "ok: {done.len()}"
+    err(e) -> "{kind(e)}: {e.message}"
+  }
+}
+
+// Directions and labels, as "up 1_create_cities, down ...".
+fn moves(done: List[migrate.Done]) -> String {
+  var out: List[String] = []
+  for d in done {
+    out.push("{d.direction} {d.label}")
+  }
+  out.join(", ")
+}
+
+fn states(m: migrate.Migrator) -> String! {
+  var out: List[String] = []
+  for s in m.status() {
+    out.push("{s.version}:{s.state}:{s.batch}")
+  }
+  out.join(" ")
+}
+
+// Three migrations about Quebec's cities.
+fn cities() -> List[migrate.Migration]! {
+  [
+    migrate.inline(1, "create_cities", """
+      -- migrate: up
+      create table cities (name varchar(100) primary key, population int);
+
+      -- migrate: down
+      drop table cities;
+      """),
+    migrate.inline(2, "add_province", """
+      -- migrate: up
+      alter table cities add column province varchar(2) default 'QC';
+
+      -- migrate: down
+      alter table cities drop column province;
+      """),
+    migrate.inline(3, "seed", """
+      -- migrate: up
+      insert into cities (name, population) values ('Montreal', 1762949), ('Quebec', 549459), ('Laval', 438366);
+
+      -- migrate: down
+      delete from cities;
+      """),
+  ]
+}
+
+fn on(db: migrate.Db) -> migrate.Migrator! {
+  migrate.new(db, cities())?.quiet().environment("")
+}
+
+// ------------------------------------------------------------ up
+
+fn test_up_applies_each_migration_once() -> ! {
+  for db in dbs("t_up") {
+    let m = on(db)
+
+    let done = m.up()
+    assert_eq(moves(done), "up 1_create_cities, up 2_add_province, up 3_seed")
+    assert_eq(done[2].statements.len(), 1)
+    assert(done[0].ms >= 0)
+    assert_eq(m.up().len(), 0)
+
+    assert_eq(m.version(), 3)
+    assert_eq(number(db, "select count(*) from cities where province = 'QC'"), 3)
+    assert_eq(states(m), "1:applied:1 2:applied:1 3:applied:1")
+
+    let first = m.status()[0]
+    assert_eq(first.label, "1_create_cities")
+    assert_eq(first.name, "create_cities")
+    assert_eq(first.applied_at.len(), 20)
+    assert(first.applied_at.ends_with("Z"), first.applied_at)
+
+    db.close()
+  }
+}
+
+fn test_up_by_one_and_up_to() -> ! {
+  for db in dbs("t_up_to") {
+    let m = on(db)
+
+    assert_eq(moves(m.up_by_one()), "up 1_create_cities")
+    assert_eq(moves(m.up_to(2)), "up 2_add_province")
+    assert_eq(m.up_to(2).len(), 0)
+    assert_eq(moves(m.up()), "up 3_seed")
+    assert_eq(states(m), "1:applied:1 2:applied:2 3:applied:3")
+
+    db.close()
+  }
+}
+
+// ------------------------------------------------------------ down
+
+fn test_down_and_down_to() -> ! {
+  for db in dbs("t_down") {
+    let m = on(db)
+    m.up()
+
+    assert_eq(moves(m.down()), "down 3_seed")
+    assert_eq(m.version(), 2)
+    assert_eq(moves(m.down_to(0)), "down 2_add_province, down 1_create_cities")
+    assert_eq(m.version(), 0)
+    assert_eq(number(db, either(db, "select count(*) from information_schema.tables where table_schema = current_schema() and table_name = 'cities'", "select count(*) from information_schema.tables where table_schema = database() and table_name = 'cities'")), 0)
+    assert_eq(m.down().len(), 0)
+
+    m.up()
+    assert_eq(moves(m.down_to(1)), "down 3_seed, down 2_add_province")
+
+    db.close()
+  }
+}
+
+fn test_redo() -> ! {
+  for db in dbs("t_redo") {
+    let m = on(db)
+    assert_eq(m.redo().len(), 0)
+
+    m.up()
+    assert_eq(moves(m.redo()), "down 3_seed, up 3_seed")
+    assert_eq(number(db, "select count(*) from cities"), 3)
+    assert_eq(m.version(), 3)
+
+    db.close()
+  }
+}
+
+fn test_reset_and_refresh() -> ! {
+  for db in dbs("t_refresh") {
+    let m = on(db)
+    m.up_to(1)
+    m.up()
+
+    assert_eq(moves(m.refresh()), "down 3_seed, down 2_add_province, down 1_create_cities, up 1_create_cities, up 2_add_province, up 3_seed")
+    assert_eq(states(m), "1:applied:1 2:applied:1 3:applied:1")
+
+    assert_eq(m.reset().len(), 3)
+    assert_eq(m.version(), 0)
+
+    db.close()
+  }
+}
+
+// ------------------------------------------------------------ Laravel's batches
+
+fn test_rollback_by_batch_and_by_step() -> ! {
+  for db in dbs("t_rollback") {
+    let m = on(db)
+    m.up_to(2)
+    m.up()
+    assert_eq(states(m), "1:applied:1 2:applied:1 3:applied:2")
+
+    assert_eq(moves(m.rollback()), "down 3_seed")
+    assert_eq(moves(m.rollback()), "down 2_add_province, down 1_create_cities")
+    assert_eq(m.rollback().len(), 0)
+
+    m.up_to(2)
+    m.up()
+    assert_eq(moves(m.rollback_steps(2)), "down 3_seed, down 2_add_province")
+    assert_eq(moves(m.refresh_steps(1)), "down 1_create_cities, up 1_create_cities, up 2_add_province, up 3_seed")
+    assert_eq(states(m), "1:applied:1 2:applied:1 3:applied:1")
+
+    db.close()
+  }
+}
+
+// ------------------------------------------------------------ fresh
+
+fn test_fresh_drops_everything_then_migrates() -> ! {
+  for db in dbs("t_fresh") {
+    let m = on(db)
+    m.up()
+
+    // Things no migration made, that fresh drops all the same.
+    db.run("create table stray (n int)")
+    db.run("create view big_cities as select name from cities where population > 500000")
+    match db.dialect() {
+      PostgreSQL -> {
+        db.run("create type mood as enum ('happy', 'sad'); create domain positive as int check (value > 0)")
+        db.run("create sequence tickets; create table uses_mood (m mood)")
+        db.run("create function twice(n int) returns int as $$ select n * 2 $$ language sql")
+        db.run("create procedure nothing() language sql as $$ select 1 $$")
+        db.run("create materialized view totals as select count(*) as n from cities")
+      }
+      MySQL -> {
+        db.run("create table child (city varchar(100), foreign key (city) references cities (name))")
+        db.run("create procedure nothing() select 1")
+        db.run("create function twice(n int) returns int deterministic return n * 2")
+      }
+    }
+
+    // Pretending drops nothing.
+    let shown = migrate.new(db, cities())?.environment("").pretend().fresh()
+    assert_eq(shown[0].direction, "drop")
+    assert(shown[0].statements.len() >= 4, "{shown[0].statements.len()}")
+    assert_eq(number(db, "select count(*) from stray"), 0)
+
+    let done = migrate.new(db, cities())?.environment("").fresh()
+    assert_eq(done[0].label, "fresh")
+    assert_eq(moves(done), "drop fresh, up 1_create_cities, up 2_add_province, up 3_seed")
+    assert_eq(m.version(), 3)
+
+    let left = either(db, """
+      select (select count(*) from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = current_schema() and c.relname in ('stray', 'big_cities', 'tickets', 'totals', 'uses_mood'))
+        + (select count(*) from pg_type t join pg_namespace n on n.oid = t.typnamespace where n.nspname = current_schema() and t.typname in ('mood', 'positive'))
+        + (select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = current_schema())
+      """, """
+      select (select count(*) from information_schema.tables where table_schema = database() and table_name in ('stray', 'big_cities', 'child'))
+        + (select count(*) from information_schema.routines where routine_schema = database())
+      """
+    )
+    assert_eq(number(db, left), 0)
+
+    db.close()
+  }
+}
+
+// ------------------------------------------------------------ edited, missing, out of order
+
+fn test_status_edited_gone_and_out_of_order() -> ! {
+  for db in dbs("t_status") {
+    let list = cities()
+    migrate.new(db, [list[0], list[2]])?.quiet().up()
+
+    // Migration 1 edited since, 2 written later on another branch, 3 gone.
+    let edited = migrate.inline(1, "create_cities", "-- migrate: up\ncreate table cities (name varchar(200) primary key, population int);\n-- migrate: down\ndrop table cities;")
+    let m = migrate.new(db, [edited, list[1]])?.quiet()
+
+    assert_eq(states(m), "1:changed:1 2:out of order:0 3:gone:1")
+    assert_eq(m.status()[2].label, "3_seed")
+
+    assert_eq(failure(m.up()), "Conflict: migrate: applied migrations were edited since: 1_create_cities. Put them back as they were and make a new migration for the change, or allow it with allow_changed() (--allow-changed)")
+    assert_eq(failure(m.allow_changed().up()), "Conflict: migrate: 2_add_province never ran, and version 3 (newer) already did. Apply them anyway with allow_out_of_order() (--allow-out-of-order), or renumber them after it")
+    assert_eq(moves(m.allow_changed().allow_out_of_order().up()), "up 2_add_province")
+
+    // 3's file is gone, so it can't be rolled back.
+    assert_eq(failure(m.down()), "NotFound: migrate: version 3 (seed) is applied, but its migration is gone, so it can't be rolled back: put its file back")
+    assert_eq(m.version(), 3)
+
+    // With every file there, a late migration is named by its label.
+    let late = migrate.new(db, [list[0], list[2], migrate.inline(2, "late", "-- migrate: up\nselect 1;")])?.quiet()
+    late.down_to(1) catch e {}
+    assert_eq(failure(migrate.new(db, cities())?.quiet().reset()), "ok: 3")
+
+    db.close()
+  }
+}
+
+fn test_out_of_order_names_the_newest() -> ! {
+  for db in dbs("t_late") {
+    let list = cities()
+    migrate.new(db, [list[0], list[2]])?.quiet().up()
+
+    assert_eq(failure(on(db).up()), "Conflict: migrate: 2_add_province never ran, and 3_seed (newer) already did. Apply them anyway with allow_out_of_order() (--allow-out-of-order), or renumber them after it")
+    assert_eq(states(on(db)), "1:applied:1 2:out of order:0 3:applied:1")
+
+    db.close()
+  }
+}
+
+fn test_rolling_back_after_out_of_order() -> ! {
+  for db in dbs("t_mixed") {
+    let list = cities()
+    migrate.new(db, [list[0], list[2]])?.quiet().up()
+    let m = on(db).allow_out_of_order()
+    m.up()
+    assert_eq(states(m), "1:applied:1 2:applied:2 3:applied:1")
+
+    // Newest batch first, then newest version.
+    assert_eq(moves(m.pretend().rollback_steps(3)), "down 2_add_province, down 3_seed, down 1_create_cities")
+    assert_eq(moves(m.rollback()), "down 2_add_province")
+
+    // A gone migration takes its place by version.
+    m.up()
+    assert_eq(states(migrate.new(db, [list[0], list[2]])?), "1:applied:1 2:gone:2 3:applied:1")
+
+    db.close()
+  }
+}
+
+fn test_a_migration_without_down_cant_be_rolled_back() -> ! {
+  for db in dbs("t_irreversible") {
+    let m = migrate.new(db, [migrate.inline(1, "forever", "-- migrate: up\ncreate table forever (n int);")])?.quiet()
+    m.up()
+
+    assert_eq(failure(m.down()), "Conflict: migrate: 1_forever has no `-- migrate: down` section, so it can't be rolled back")
+    assert_eq(m.version(), 1)
+
+    db.close()
+  }
+}
+
+// ------------------------------------------------------------ failures
+
+fn test_a_failure_rolls_back_and_says_where() -> ! {
+  for db in dbs("t_failure") {
+    let m = migrate.new(db, [migrate.inline(1, "broken", "-- migrate: up\ncreate table half (n int);\ninsert into nowhere values (1);\n-- migrate: down\ndrop table half;")])?.quiet()
+
+    let e = err_of(m.up())
+    assert(e.message.starts_with("migrate: 1_broken (up) failed at statement 2 of 2: "), e.message)
+    assert_eq(e.fields["migration"] ?? "", "1_broken")
+    assert_eq(e.fields["statement"] ?? "", "insert into nowhere values (1)")
+    assert_eq(m.version(), 0)
+
+    match db.dialect() {
+      PostgreSQL -> {
+        // The whole migration was undone, table included.
+        assert(not e.message.contains("stay done"), e.message)
+        assert_eq(number(db, "select count(*) from information_schema.tables where table_schema = current_schema() and table_name = 'half'"), 0)
+      }
+      MySQL -> {
+        assert(e.message.ends_with("(statements 1 to 1 stay done: MySQL commits each schema change at once)"), e.message)
+        assert_eq(number(db, "select count(*) from information_schema.tables where table_schema = database() and table_name = 'half'"), 1)
+      }
+    }
+
+    // The first statement failing needs no note.
+    let first = migrate.new(db, [migrate.inline(2, "first", "-- migrate: up\ninsert into nowhere values (1);")])?.quiet()
+    let e1 = err_of(first.up())
+    assert(not e1.message.contains("stay done"), e1.message)
+
+    db.close()
+  }
+}
+
+// ------------------------------------------------------------ transactions
+
+fn test_no_transaction_migrations() -> ! {
+  for db in dbs("t_no_tx") {
+    let index = either(db, "create index concurrently cities_by_population on cities (population)", "create index cities_by_population on cities (population)")
+    let m = migrate.new(db, [
+      migrate.inline(1, "create_cities", "-- migrate: up\ncreate table cities (name varchar(100), population int);"),
+      migrate.inline(2, "index", "-- migrate: no transaction\n-- migrate: up\n{index};\n-- migrate: down\ndrop index cities_by_population{either(db, "", " on cities")};"),
+    ])?.quiet()
+
+    assert_eq(moves(m.up()), "up 1_create_cities, up 2_index")
+    assert_eq(moves(m.down()), "down 2_index")
+
+    let broken = migrate.new(db, [migrate.inline(3, "outside", "-- migrate: no transaction\n-- migrate: up\ncreate table outside (n int);\ninsert into nowhere values (1);")])?.quiet()
+    let e = err_of(broken.up())
+    assert(e.message.ends_with("(statements 1 to 1 stay done: it runs without a transaction)"), e.message)
+
+    db.close()
+  }
+}
+
+fn test_statement_blocks_and_functions() -> ! {
+  for db in dbs("t_blocks") {
+    let body = either(db, """
+      create function add_tax(cents int) returns int as $$
+      begin
+        return cents + cents * 14975 / 100000;
+      end;
+      $$ language plpgsql;
+      """, """
+      -- migrate: begin
+      create function add_tax(cents int) returns int deterministic
+      begin
+        declare taxes int;
+        set taxes = cents * 14975 div 100000;
+        return cents + taxes;
+      end;
+      -- migrate: end
+      """
+    )
+    let m = migrate.new(db, [migrate.inline(1, "taxes", "-- migrate: up\n{body}\n-- migrate: down\ndrop function add_tax{either(db, "(int)", "")};")])?.quiet()
+
+    m.up()
+    assert_eq(number(db, "select add_tax(1000)"), 1149)
+    m.down()
+
+    db.close()
+  }
+}
+
+// ------------------------------------------------------------ migrations in BinX
+
+fn add_quebec(db: migrate.Db) -> ! {
+  let p = db.dialect()
+  db.exec("insert into cities (name, population) values ({p.param(1)}, {p.param(2)})", ["Sherbrooke", "172950"])
+  let rows = db.rows("select name, population from cities where name = {p.param(1)}", ["Sherbrooke"])
+  assert_eq(rows[0][1] ?? "", "172950")
+}
+
+fn remove_quebec(db: migrate.Db) -> ! {
+  db.exec("delete from cities where name = 'Sherbrooke'", [])
+}
+
+fn fail_halfway(db: migrate.Db) -> ! {
+  db.exec("insert into cities (name) values ('Gatineau')", [])
+  Conflict("no room for Gatineau", {"city": "Gatineau"})
+}
+
+fn test_migrations_in_binx_code() -> ! {
+  for db in dbs("t_code") {
+    let list = cities()
+    let m = migrate.new(db, [list[0], migrate.code(2, "add_sherbrooke", add_quebec, remove_quebec)])?.quiet()
+
+    assert_eq(moves(m.up()), "up 1_create_cities, up 2_add_sherbrooke")
+    assert_eq(number(db, "select count(*) from cities"), 1)
+    assert_eq(moves(migrate.new(db, [list[0], migrate.code(2, "add_sherbrooke", add_quebec, remove_quebec)])?.pretend().down()), "down 2_add_sherbrooke")
+    assert_eq(moves(m.down()), "down 2_add_sherbrooke")
+    assert_eq(number(db, "select count(*) from cities"), 0)
+    assert_eq(db.value("select name from cities", []), "")
+
+    let broken = migrate.new(db, [list[0], migrate.code(3, "gatineau", fail_halfway, remove_quebec)])?.quiet()
+    let e = err_of(broken.up())
+    assert_eq(kind(e), "Conflict")
+    assert_eq(e.message, "migrate: 3_gatineau (up) failed: no room for Gatineau")
+    assert_eq(e.fields["migration"] ?? "", "3_gatineau")
+    assert_eq(e.fields["city"] ?? "", "Gatineau")
+
+    // Its insert went with the rollback.
+    assert_eq(number(db, "select count(*) from cities"), 0)
+
+    db.close()
+  }
+}
+
+// ------------------------------------------------------------ pretend
+
+fn test_pretend_runs_nothing() -> ! {
+  for db in dbs("t_pretend") {
+    let list = cities()
+    let empty_down = migrate.inline(4, "nothing_back", "-- migrate: up\nselect 1;\n-- migrate: down\n")
+    let m = migrate.new(db, [list[0], list[1], list[2], empty_down])?.environment("")
+
+    let done = m.pretend().up()
+    assert_eq(moves(done), "up 1_create_cities, up 2_add_province, up 3_seed, up 4_nothing_back")
+    assert_eq(done[0].statements[0], "create table cities (name varchar(100) primary key, population int)")
+    assert_eq(done[0].ms, 0)
+    assert_eq(m.version(), 0)
+    assert_eq(m.status().len(), 4)
+
+    // Pretending never even creates the migrations table.
+    assert_eq(number(db, either(db, "select count(*) from information_schema.tables where table_schema = current_schema()", "select count(*) from information_schema.tables where table_schema = database()")), 0)
+
+    m.quiet().up()
+    assert_eq(moves(m.pretend().refresh()), "down 4_nothing_back, down 3_seed, down 2_add_province, down 1_create_cities, up 1_create_cities, up 2_add_province, up 3_seed, up 4_nothing_back")
+    assert_eq(m.version(), 4)
+
+    db.close()
+  }
+}
+
+// ------------------------------------------------------------ production
+
+fn test_production_needs_force_to_undo() -> ! {
+  for db in dbs("t_production") {
+    let m = on(db).environment("production")
+    m.up()
+
+    assert_eq(failure(m.down()), "Forbidden: migrate: `down` undoes migrations, and this is production (production): run it with force() (--force) if you mean it, or pretend() (--pretend) to see what it would do")
+    assert_eq(failure(m.environment("PROD").fresh()), "Forbidden: migrate: `fresh` undoes migrations, and this is production (PROD): run it with force() (--force) if you mean it, or pretend() (--pretend) to see what it would do")
+    assert_eq(moves(m.pretend().down()), "down 3_seed")
+    assert_eq(moves(m.force().down()), "down 3_seed")
+    assert_eq(moves(m.environment("staging").down()), "down 2_add_province")
+
+    db.close()
+  }
+}
+
+// ------------------------------------------------------------ the lock
+
+fn racer(url: String, list: List[migrate.Migration], out: Channel[Int]) {
+  let n = match race(url, list) {
+    ok(k) -> k
+    err(e) -> {
+      print(e.message)
+      -1
+    }
+  }
+  out.send(n)
+}
+
+fn race(url: String, list: List[migrate.Migration]) -> Int! {
+  let db = migrate.connect(url)
+  let done = migrate.new(db, list)?.quiet().up()
+  db.close()
+  done.len()
+}
+
+fn test_servers_starting_together_run_each_migration_once() -> ! {
+  for url in places("t_race") {
+    let db = migrate.connect(url)
+    let slow = either(db, "select pg_sleep(0.2)", "select sleep(0.2)")
+    let list = [
+      migrate.inline(1, "hits", "-- migrate: up\ncreate table hits (n int);"),
+      migrate.inline(2, "slow", "-- migrate: up\n{slow};\ninsert into hits values (2);"),
+      migrate.inline(3, "more", "-- migrate: up\ninsert into hits values (3);"),
+    ]
+
+    let out: Channel[Int] = channel()
+    for _ in 0..6 {
+      spawn racer(url, list, out)
+    }
+
+    var total = 0
+    for _ in 0..6 {
+      total += out.receive() ?? -100
+    }
+
+    assert_eq(total, 3)
+    assert_eq(number(db, "select count(*) from hits"), 2)
+    assert_eq(number(db, "select count(*) from binx_migrations"), 3)
+
+    db.close()
+  }
+}
+
+fn test_waiting_for_the_lock_has_a_limit() -> ! {
+  for url in places("t_lock_wait") {
+    let db = migrate.connect(url)
+    let other = migrate.connect(url)
+    let d = db.dialect()
+
+    // Another server holds the lock.
+    assert(has(["t", "1"], other.value(d.try_lock(), ["binx_migrations"])))
+
+    let m = migrate.new(db, cities())?.environment("").with_lock_wait(300)
+    let e = err_of(m.up())
+    assert_eq(kind(e), "Unavailable")
+    assert_eq(e.message, "migrate: another server is running migrations on this database, and they didn't finish within 300 ms (with_lock_wait sets how long to wait)")
+
+    other.value(d.unlock(), ["binx_migrations"])
+    assert_eq(m.quiet().up().len(), 3)
+
+    other.close()
+    db.close()
+  }
+}
+
+fn has(list: List[String], s: String) -> Bool {
+  for x in list {
+    if x == s {
+      return true
+    }
+  }
+  false
+}
+
+// ------------------------------------------------------------ lock timeouts
+
+fn test_a_busy_table_makes_a_change_give_up() -> ! {
+  for url in places("t_busy") {
+    let db = migrate.connect(url)
+    let other = migrate.connect(url)
+    let list = cities()
+    let m = migrate.new(db, [list[0], migrate.inline(2, "note", "-- migrate: up\nalter table cities add column note varchar(10);")])?.quiet().with_lock_timeout(300)
+
+    m.up_by_one()
+    let setting = either(db, "show lock_timeout", "select @@session.lock_wait_timeout")
+    let before = db.value(setting, [])
+
+    // Another connection holds the table.
+    match db.dialect() {
+      PostgreSQL -> {
+        other.run("begin")
+        other.run("lock table cities in access exclusive mode")
+      }
+      MySQL -> {
+        other.run("lock tables cities write")
+      }
+    }
+
+    let e = err_of(m.up())
+    assert(e.message.contains("migrate: 2_note (up) failed at statement 1 of 1: "), e.message)
+    assert(e.message.lower().contains("lock"), e.message)
+    assert_eq(m.version(), 1)
+
+    other.run(either(db, "rollback", "unlock tables"))
+    assert_eq(moves(m.up()), "up 2_note")
+
+    // The connection's own setting is back as it was.
+    assert_eq(db.value(setting, []), before)
+
+    other.close()
+    db.close()
+  }
+}
+
+// ------------------------------------------------------------ pools
+
+fn test_a_pool_lends_one_connection_for_the_run() -> ! {
+  let urls = places("t_pool")
+  let pools = [migrate.Postgres(postgres.pool(urls[0], 2)), migrate.Mysql(mysql.pool(urls[1], 2))]
+
+  for db in pools {
+    let m = on(db)
+    assert_eq(m.up().len(), 3)
+    assert_eq(m.down().len(), 1)
+    assert_eq(m.version(), 2)
+    db.close()
+
+    let e = err_of(m.up())
+    assert_eq(kind(e), "Unavailable")
+  }
+}
+
+// ------------------------------------------------------------ settings
+
+fn test_another_table_name() -> ! {
+  for db in dbs("t_table") {
+    let m = on(db).with_table("schema_migrations")
+    m.install()
+    assert_eq(m.status().len(), 3)
+    m.up()
+
+    assert_eq(number(db, "select count(*) from schema_migrations"), 3)
+    assert_eq(on(db).version(), 0)
+
+    assert_eq(failure(on(db).with_table("bad name").up()), "Invalid: migrate: the table's name is letters, digits and _ (starting with a letter or _), up to 63 of them, not \"bad name\"")
+    assert_eq(failure(on(db).with_table("1st").up()), "Invalid: migrate: the table's name is letters, digits and _ (starting with a letter or _), up to 63 of them, not \"1st\"")
+    assert_eq(failure(on(db).with_table("").up()), "Invalid: migrate: the table's name is letters, digits and _ (starting with a letter or _), up to 63 of them, not \"\"")
+
+    db.close()
+  }
+}
+
+fn test_the_check_before_up() -> ! {
+  for db in dbs("t_check") {
+    let list = cities()
+    let risky = migrate.inline(4, "drop_province", "-- migrate: up\nalter table cities drop column province;")
+    let m = migrate.new(db, [list[0], list[1], list[2], risky])?.quiet()
+
+    assert_eq(m.check().len(), 1)
+    let e = err_of(m.strict().up())
+    assert_eq(kind(e), "Invalid")
+    assert(e.message.starts_with("migrate: the check found 1 problem(s), and strict() is on:\n4_drop_province: "), e.message)
+    assert_eq(m.version(), 0)
+
+    // Without strict, it warns and goes on.
+    assert_eq(migrate.new(db, [list[0], list[1], list[2], risky])?.environment("").up().len(), 4)
+    assert_eq(m.check().len(), 0)
+
+    db.close()
+  }
+}
+
+fn test_connecting_by_address() -> ! {
+  let e = err_of_db(migrate.connect("sqlite://cities.db"))
+  assert_eq(kind(e), "Invalid")
+  assert_eq(e.message, "migrate: the address starts with postgres://, postgresql://, mysql:// or mariadb:// (set DATABASE_URL), not \"sqlite\"")
+  assert_eq(err_of_db(migrate.connect("")).message, "migrate: the address starts with postgres://, postgresql://, mysql:// or mariadb:// (set DATABASE_URL), not \"\"")
+
+  migrate.connect(PG.replace("postgres://", "postgresql://")).close()
+  migrate.connect(MY.replace("mysql://", "mariadb://")).close()
+}
+
+fn test_status_of_nothing() -> ! {
+  for db in dbs("t_nothing") {
+    let m = migrate.new(db, [])?.quiet()
+    assert_eq(migrate.status_table(m.status()), "applied at            batch  state         migration\n(no migrations)")
+    assert_eq(m.up().len(), 0)
+
+    let table = migrate.status_table(on(db).status())
+    assert(table.contains("\n-                     -      pending       1_create_cities"), table)
+
+    db.close()
+  }
+}

@@ -1,0 +1,185 @@
+// The check: which changes it warns about, on each database, and how a
+// migration allows one. No database.
+
+import migrate
+
+// The rules the check finds in an up section, joined by commas.
+fn rules(dialect: migrate.Dialect, up: String) -> String {
+  let m = migrate.inline(1, "x", "-- migrate: up\n{up}") catch e {
+    return "unreadable: {e.message}"
+  }
+
+  var found: List[String] = []
+  for w in migrate.lint([m], dialect) {
+    found.push(w.rule)
+  }
+  found.join(",")
+}
+
+fn pg(up: String) -> String {
+  rules(migrate.PostgreSQL, up)
+}
+
+fn my(up: String) -> String {
+  rules(migrate.MySQL, up)
+}
+
+// ------------------------------------------------------------ indexes
+
+fn test_an_index_without_concurrently() {
+  assert_eq(pg("create index cities_by_name on cities (name);"), "index-not-concurrent")
+  assert_eq(pg("CREATE UNIQUE INDEX cities_by_name ON ONLY public.cities (name);"), "index-not-concurrent")
+  assert_eq(pg("create index on cities (name);"), "index-not-concurrent")
+  assert_eq(pg("create index;"), "index-not-concurrent")
+
+  // MySQL builds indexes online already.
+  assert_eq(my("create index cities_by_name on cities (name);"), "")
+}
+
+fn test_concurrently_outside_a_transaction_is_fine() {
+  assert_eq(pg("-- migrate: no transaction\ncreate index concurrently if not exists cities_by_name on cities (name);"), "")
+  assert_eq(pg("-- migrate: no transaction\ndrop index concurrently cities_by_name;"), "")
+  assert_eq(pg("-- migrate: no transaction\nrefresh materialized view concurrently totals;"), "")
+}
+
+fn test_concurrently_inside_a_transaction_is_refused() {
+  assert_eq(pg("create index concurrently cities_by_name on cities (name);"), "concurrently-in-transaction")
+}
+
+fn test_an_index_on_a_new_table_is_fine() {
+  assert_eq(pg("create table if not exists cities (name text);\ncreate index cities_by_name on cities (name);"), "")
+  assert_eq(pg("create unlogged table app.cities (name text);\ncreate index on app.cities (name);"), "")
+}
+
+fn test_dropping_an_index() {
+  assert_eq(pg("drop index cities_by_name;"), "drop-index-not-concurrent")
+  assert_eq(my("drop index cities_by_name on cities;"), "")
+}
+
+// ------------------------------------------------------------ columns
+
+fn test_not_null_without_a_default() {
+  assert_eq(pg("alter table cities add column province text not null;"), "not-null-without-default")
+  assert_eq(my("ALTER TABLE `cities` ADD `province` varchar(2) NOT NULL;"), "not-null-without-default")
+  assert_eq(pg("alter table cities add column province text not null default 'QC';"), "")
+  assert_eq(pg("alter table cities add column province text;"), "")
+  assert_eq(pg("alter table cities add column id bigint generated always as identity not null;"), "")
+  assert_eq(my("alter table cities add column id bigint not null auto_increment;"), "")
+}
+
+fn test_a_default_that_rewrites_the_table() {
+  assert_eq(pg("alter table cities add column token uuid default gen_random_uuid();"), "volatile-default")
+  assert_eq(pg("alter table cities add column at timestamptz default clock_timestamp();"), "volatile-default")
+  assert_eq(pg("alter table cities add column at timestamptz not null default now();"), "")
+  assert_eq(my("alter table cities add column at double default (rand());"), "")
+}
+
+fn test_a_unique_column() {
+  assert_eq(pg("alter table cities add column code text unique;"), "unique-constraint")
+  assert_eq(pg("alter table cities add column id bigint primary key;"), "unique-constraint")
+  assert_eq(my("alter table cities add column code varchar(9) unique;"), "")
+}
+
+fn test_changing_a_columns_type() {
+  assert_eq(pg("alter table cities alter column population type bigint;"), "column-type-change")
+  assert_eq(pg("alter table cities alter population set data type bigint using population::bigint;"), "column-type-change")
+  assert_eq(my("alter table cities modify population bigint;"), "column-type-change")
+  assert_eq(my("alter table cities change population people bigint;"), "column-type-change")
+  assert_eq(pg("alter table cities alter column population set default 0;"), "")
+}
+
+fn test_set_not_null() {
+  assert_eq(pg("alter table cities alter column province set not null;"), "set-not-null")
+  assert_eq(pg("alter table cities alter column province drop not null;"), "")
+}
+
+fn test_dropping_and_renaming_columns() {
+  assert_eq(pg("alter table cities drop column province;"), "drop-column")
+  assert_eq(my("alter table cities drop column province;"), "drop-column")
+  assert_eq(pg("alter table cities rename column province to region;"), "rename")
+  assert_eq(pg("alter table cities rename to towns;"), "rename")
+  assert_eq(my("rename table cities to towns;"), "rename")
+  assert_eq(my("alter table cities rename index a to b;"), "")
+  assert_eq(pg("alter table cities rename constraint a to b;"), "")
+  assert_eq(pg("alter table cities drop constraint a;"), "")
+}
+
+// ------------------------------------------------------------ constraints
+
+fn test_foreign_keys() {
+  assert_eq(pg("alter table orders add constraint orders_city foreign key (city) references cities (name);"), "foreign-key-validation")
+  assert_eq(my("alter table orders add foreign key (city) references cities (name);"), "foreign-key-validation")
+  assert_eq(pg("alter table orders add constraint orders_city foreign key (city) references cities (name) not valid;"), "")
+  assert_eq(pg("alter table orders validate constraint orders_city;"), "")
+}
+
+fn test_checks() {
+  assert_eq(pg("alter table cities add constraint positive check (population > 0);"), "check-validation")
+  assert_eq(pg("alter table cities add check (population > 0) not valid;"), "")
+  assert_eq(my("alter table cities add constraint positive check (population > 0);"), "")
+}
+
+fn test_unique_constraints() {
+  assert_eq(pg("alter table cities add constraint cities_code unique (code);"), "unique-constraint")
+  assert_eq(pg("alter table cities add primary key (id);"), "unique-constraint")
+  assert_eq(pg("alter table cities add constraint cities_code unique using index cities_code_index;"), "")
+  assert_eq(my("alter table cities add unique (code);"), "")
+}
+
+// ------------------------------------------------------------ several at once
+
+fn test_each_action_of_an_alter_table() {
+  assert_eq(pg("alter table if exists only cities add column a int not null, alter column b type text, drop column c;"), "not-null-without-default,column-type-change,drop-column")
+  assert_eq(pg("alter table cities add column a numeric(10, 2) not null default 0, add column b int;"), "")
+}
+
+fn test_whole_table_rewrites() {
+  assert_eq(pg("vacuum full cities;"), "table-rewrite")
+  assert_eq(pg("cluster cities using cities_pkey;"), "table-rewrite")
+  assert_eq(my("optimize table cities;"), "table-rewrite")
+  assert_eq(pg("refresh materialized view totals;"), "refresh-not-concurrent")
+  assert_eq(pg("vacuum cities;"), "")
+}
+
+fn test_a_new_table_is_never_warned_about() {
+  assert_eq(pg("create table cities (name text);\nalter table cities add column province text not null;\nalter table cities alter column name type varchar(80);"), "")
+}
+
+fn test_other_statements_are_fine() {
+  assert_eq(pg("insert into cities values ('Montreal');\nupdate cities set population = 0;\nalter table;"), "")
+  assert_eq(my("create table cities (name varchar(80));"), "")
+}
+
+// ------------------------------------------------------------ allowing
+
+fn test_a_migration_allows_rules() -> ! {
+  assert_eq(pg("-- migrate: allow drop-column\nalter table cities drop column a, alter column b type text;"), "column-type-change")
+  assert_eq(pg("-- migrate: allow all\nalter table cities drop column a, alter column b type text;"), "")
+}
+
+fn test_down_sections_are_not_checked() {
+  assert_eq(pg("select 1;\n-- migrate: down\nalter table cities drop column a;"), "")
+}
+
+fn test_what_a_warning_says() -> ! {
+  let m = migrate.inline(7, "big", "-- migrate: up\nalter table cities\n  drop column a;")
+  let w = migrate.lint([m], migrate.PostgreSQL)[0]
+
+  assert_eq(w.version, 7)
+  assert_eq(w.label, "7_big")
+  assert_eq(w.statement, "alter table cities\n  drop column a")
+  assert_eq(w.text(), "7_big: the version of the program still running during the deploy may read this column: stop using it in the code first, deploy, then drop it [drop-column]\n    alter table cities drop column a")
+
+  // A long statement is cut, never in the middle of a character.
+  let long = migrate.inline(8, "long", "-- migrate: up\nalter table cities drop column a, add column b text default 'éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé';")
+  let text = migrate.lint([long], migrate.PostgreSQL)[0].text()
+  assert(text.ends_with("..."), text)
+
+  assert_eq(migrate.cut("abcé", 4), "abc...")
+  assert_eq(migrate.cut("abc", 4), "abc")
+}
+
+fn test_dialect_names() {
+  assert_eq(migrate.PostgreSQL.name(), "PostgreSQL")
+  assert_eq(migrate.MySQL.name(), "MySQL")
+}

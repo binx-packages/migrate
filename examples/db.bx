@@ -1,0 +1,16 @@
+// This project's migration command, in four lines: every command and
+// option of `migrate.cli` (run it with `help` to see them).
+//
+//   cd examples && DATABASE_URL=postgres://user:password@localhost:5432/shop binx run db.bx status
+//   binx run db.bx up
+//   binx run db.bx rollback --step 2
+//   binx run db.bx create add_mayor
+
+import env
+import migrate
+import os
+
+fn main() -> ! {
+  let db = migrate.connect(env.get("DATABASE_URL") ?? "")
+  migrate.cli(db, "migrations", os.args())
+}

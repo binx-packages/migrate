@@ -1,0 +1,2492 @@
+/*
+  migrate: database migrations for PostgreSQL and MySQL (or MariaDB),
+  written in BinX.
+
+    import migrate
+
+    fn main() -> ! {
+      let db = migrate.connect("postgres://binx:secret@localhost:5432/shop")
+      let m = migrate.new(db, migrate.files("migrations"))
+
+      m.up()
+    }
+
+  Each migration is one SQL file, named by its version and what it does
+  (`0001_create_cities.sql`), with an up and a down section:
+
+    -- migrate: up
+    create table cities (name text primary key, population int);
+
+    -- migrate: down
+    drop table cities;
+
+  They run in the order of their versions, each in a transaction, and each
+  is recorded in a table (`binx_migrations`), so it runs once. A lock held
+  on the server (PostgreSQL's advisory lock, MySQL's GET_LOCK) makes sure
+  two servers starting at the same moment never run them twice. Before a
+  migration runs, a check warns about changes that would lock a busy table.
+
+  The file reads top to bottom:
+
+    databases        the database kinds, and every difference between them
+    migrations       what a migration holds; reading the files
+    the parser       sections, directives, and splitting SQL into statements
+    the check        warnings about changes that lock a busy table
+    the migrator     settings; up, down, rollback, status...; and running
+                     them: the lock, the table, one migration in its
+                     transaction
+    files            create and fix
+    the command      migrate.cli: a whole command line in one call
+    helpers          small pieces used everywhere
+*/
+
+import crypto
+import env
+import fs
+import mysql
+import postgres
+import time
+
+// ================================================================ databases
+
+/*
+  Every difference between the databases lives in this section: a new one
+  (SQLite, next) is a case in `Dialect`, a case in `Db`, and an answer in
+  each method below. The compiler lists every `match` still missing it.
+*/
+
+// The kind of database, for what differs between them: placeholders,
+// quoting, locks, and the SQL of the migrations table.
+enum Dialect {
+  PostgreSQL
+  MySQL
+
+  fn name(self) -> String {
+    match self {
+      PostgreSQL -> "PostgreSQL"
+      MySQL -> "MySQL"
+    }
+  }
+
+  // The placeholder for the n-th value of a statement (from 1).
+  fn param(self, n: Int) -> String {
+    match self {
+      PostgreSQL -> "${n}"
+      MySQL -> "?"
+    }
+  }
+
+  // A table name, quoted so it can never end early.
+  fn quote(self, name: String) -> String {
+    match self {
+      PostgreSQL -> postgres.identifier(name)
+      MySQL -> mysql.identifier(name)
+    }
+  }
+
+  // Whether a transaction can undo a schema change (CREATE, ALTER, DROP).
+  // MySQL commits each one at once, so a migration that fails halfway
+  // leaves the statements before it done.
+  fn transactional_ddl(self) -> Bool {
+    match self {
+      PostgreSQL -> true
+      MySQL -> false
+    }
+  }
+
+  fn create_table(self, table: String) -> String {
+    let t = self.quote(table)
+
+    match self {
+      PostgreSQL -> """
+        create table if not exists {t} (
+          version bigint primary key,
+          name text not null,
+          batch integer not null,
+          checksum text not null,
+          applied_at timestamptz not null default now()
+        )
+        """
+      MySQL -> """
+        create table if not exists {t} (
+          version bigint not null primary key,
+          name varchar(255) not null,
+          batch int not null,
+          checksum varchar(64) not null,
+          applied_at datetime(6) not null default current_timestamp(6)
+        )
+        """
+    }
+  }
+
+  // Gives one row with `n`, 1 when the table exists: in the current schema
+  // (PostgreSQL's search_path) or the current database (MySQL).
+  fn table_exists(self) -> String {
+    match self {
+      PostgreSQL -> "select count(*) as n from information_schema.tables where table_schema = current_schema() and table_name = $1"
+      MySQL -> "select count(*) as n from information_schema.tables where table_schema = database() and table_name = ?"
+    }
+  }
+
+  // The applied migrations, oldest version first, with the time as ISO
+  // text in UTC.
+  fn applied(self, table: String) -> String {
+    let t = self.quote(table)
+
+    match self {
+      PostgreSQL -> "select version, name, batch, checksum, to_char(applied_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as applied_at from {t} order by version"
+      MySQL -> "select version, name, batch, checksum, date_format(applied_at, '%Y-%m-%dT%H:%i:%sZ') as applied_at from {t} order by version"
+    }
+  }
+
+  fn record(self, table: String) -> String {
+    "insert into {self.quote(table)} (version, name, batch, checksum) values ({self.param(1)}, {self.param(2)}, {self.param(3)}, {self.param(4)})"
+  }
+
+  fn forget(self, table: String) -> String {
+    "delete from {self.quote(table)} where version = {self.param(1)}"
+  }
+
+  /*
+    The lock: one per migrations table, held by the session, so it goes
+    away by itself if the connection drops. Trying (instead of waiting on
+    the server) lets the wait have a limit and a clear message. Both take
+    the table's name, and the server makes the lock's key from it.
+
+    PostgreSQL's advisory locks belong to one database and take a number:
+    the first 8 bytes of an MD5 of the schema and table names. MySQL's
+    GET_LOCK names are shared by the whole server, so the database's name
+    goes in too, hashed to fit MySQL's 64 characters.
+  */
+  fn try_lock(self) -> String {
+    match self {
+      PostgreSQL -> "select pg_try_advisory_lock({PG_KEY}) as v"
+      MySQL -> "select get_lock({MY_KEY}, 0) as v"
+    }
+  }
+
+  fn unlock(self) -> String {
+    match self {
+      PostgreSQL -> "select pg_advisory_unlock({PG_KEY}) as v"
+      MySQL -> "select release_lock({MY_KEY}) as v"
+    }
+  }
+
+  // How long a schema change may wait for a table's lock before failing,
+  // instead of queueing every query behind it.
+  fn set_lock_timeout(self, ms: Int) -> String {
+    match self {
+      PostgreSQL -> "set lock_timeout = {ms}"
+      MySQL -> "set session lock_wait_timeout = {(ms + 999) / 1000}"
+    }
+  }
+
+  fn reset_lock_timeout(self) -> String {
+    match self {
+      PostgreSQL -> "reset lock_timeout"
+      MySQL -> "set session lock_wait_timeout = default"
+    }
+  }
+
+  /*
+    The statements that empty the schema (PostgreSQL: the current one) or
+    the database (MySQL), for `fresh`. Each row gives one `drop`, written
+    by the server itself so every name is quoted its way. Objects that
+    belong to an extension (PostGIS's tables, say) are left alone.
+  */
+  fn drops(self) -> String {
+    match self {
+      PostgreSQL -> """
+        select v from (
+          select 1 as o, 'drop ' || case c.relkind when 'v' then 'view' when 'm' then 'materialized view' when 'S' then 'sequence' when 'f' then 'foreign table' else 'table' end || ' if exists ' || quote_ident(c.relname) || ' cascade' as v
+          from pg_class c join pg_namespace n on n.oid = c.relnamespace
+          where n.nspname = current_schema() and c.relkind in ('r', 'p', 'v', 'm', 'S', 'f')
+            and not exists (select 1 from pg_depend d where d.objid = c.oid and d.deptype = 'e')
+          union all
+          select 2, 'drop ' || case t.typtype when 'd' then 'domain' else 'type' end || ' if exists ' || quote_ident(t.typname) || ' cascade'
+          from pg_type t join pg_namespace n on n.oid = t.typnamespace
+          where n.nspname = current_schema() and t.typtype in ('e', 'd', 'c', 'r')
+            and (t.typrelid = 0 or (select c.relkind from pg_class c where c.oid = t.typrelid) = 'c')
+            and not exists (select 1 from pg_depend d where d.objid = t.oid and d.deptype = 'e')
+          union all
+          select 3, 'drop ' || case p.prokind when 'p' then 'procedure' else 'function' end || ' if exists ' || p.oid::regprocedure::text || ' cascade'
+          from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+          where n.nspname = current_schema() and p.prokind in ('f', 'p')
+            and not exists (select 1 from pg_depend d where d.objid = p.oid and d.deptype = 'e')
+        ) as drops order by o, v
+        """
+      MySQL -> """
+        select v from (
+          select 1 as o, concat('drop ', case table_type when 'VIEW' then 'view' when 'SEQUENCE' then 'sequence' else 'table' end, ' if exists `', replace(table_name, '`', '``'), '`') as v
+          from information_schema.tables where table_schema = database()
+          union all
+          select 2, concat('drop ', lower(routine_type), ' if exists `', replace(routine_name, '`', '``'), '`')
+          from information_schema.routines where routine_schema = database()
+        ) as drops order by o, v
+        """
+    }
+  }
+
+  // Around the drops: MySQL refuses to drop a table another one points to,
+  // unless foreign keys are off for the session.
+  fn before_drops(self) -> List[String] {
+    match self {
+      PostgreSQL -> []
+      MySQL -> ["set foreign_key_checks = 0"]
+    }
+  }
+
+  fn after_drops(self) -> List[String] {
+    match self {
+      PostgreSQL -> []
+      MySQL -> ["set foreign_key_checks = 1"]
+    }
+  }
+}
+
+let PG_KEY = "('x' || substr(md5('binx_migrate:' || current_schema() || '.' || $1), 1, 16))::bit(64)::bigint"
+let MY_KEY = "concat('binx_migrate:', left(sha2(concat(database(), '.', ?), 256), 40))"
+
+// A connection to a database: one of the packages' connections (or pools).
+//
+//   migrate.Postgres(postgres.connect(url)?)
+//   migrate.Mysql(mysql.pool(url, 4)?)
+//
+// A migration written in BinX (see `code`) gets one, to run its SQL.
+enum Db {
+  Postgres(conn: postgres.Conn)
+  Mysql(conn: mysql.Conn)
+
+  fn dialect(self) -> Dialect {
+    match self {
+      Postgres(_) -> PostgreSQL
+      Mysql(_) -> MySQL
+    }
+  }
+
+  // Runs SQL without values: one statement, or several separated by `;`.
+  fn run(self, sql: String) -> Int! {
+    match self {
+      Postgres(c) -> c.run(sql)
+      Mysql(c) -> c.run(sql)
+    }
+  }
+
+  // Runs one statement with its values ($1, $2... on PostgreSQL, ? on
+  // MySQL), and gives how many rows it changed.
+  fn exec(self, sql: String, values: List[String?]) -> Int! {
+    match self {
+      Postgres(c) -> c.exec(sql, values)
+      Mysql(c) -> c.exec(sql, values)
+    }
+  }
+
+  // The rows of one statement, each a list of its columns as text (none for
+  // NULL), in the order the statement names them.
+  fn rows(self, sql: String, values: List[String?]) -> List[List[String?]]! {
+    var out: List[List[String?]] = []
+
+    match self {
+      Postgres(c) -> {
+        for row in c.query(sql, values) {
+          var cells: List[String?] = []
+          for name in row.columns_of() {
+            cells.push(row.string(name))
+          }
+          out.push(cells)
+        }
+      }
+      Mysql(c) -> {
+        for row in c.query(sql, values) {
+          var cells: List[String?] = []
+          for name in row.columns_of() {
+            cells.push(row.string(name))
+          }
+          out.push(cells)
+        }
+      }
+    }
+
+    out
+  }
+
+  // The first column of the first row, as text ("" for NULL or no row).
+  fn value(self, sql: String, values: List[String?]) -> String! {
+    let rows = self.rows(sql, values)
+
+    if rows.len() == 0 {
+      return ""
+    }
+    rows[0][0] ?? ""
+  }
+
+  // One connection for the whole run: the lock belongs to a session, so on
+  // a pool, one connection is borrowed until `unpin`.
+  fn pin(self) -> Session! {
+    match self {
+      Postgres(c) -> match c.acquire() {
+        ok(one) -> Session(Postgres(one), true)
+        err(e) -> pinned_itself(self, e)
+      }
+      Mysql(c) -> match c.acquire() {
+        ok(one) -> Session(Mysql(one), true)
+        err(e) -> pinned_itself(self, e)
+      }
+    }
+  }
+
+  fn close(self) {
+    match self {
+      Postgres(c) -> c.close()
+      Mysql(c) -> c.close()
+    }
+  }
+}
+
+// A connection held for a run: borrowed from a pool (given back at the
+// end), or the connection itself.
+type Session {
+  db: Db
+  borrowed: Bool
+
+  fn unpin(self) {
+    if self.borrowed {
+      self.db.close()
+    }
+  }
+}
+
+// `acquire` on a single connection says Invalid: that connection is the
+// session. Anything else (a closed pool) is a real failure.
+private fn pinned_itself(db: Db, e: Error) -> Session! {
+  match e.kind {
+    Invalid -> {}
+    _ -> return e
+  }
+
+  Session(db, false)
+}
+
+// Connects by the address's scheme: postgres:// or postgresql:// with the
+// postgres package, mysql:// or mariadb:// with the mysql package.
+fn connect(url: String) -> Db! {
+  if url.starts_with("postgres://") or url.starts_with("postgresql://") {
+    return Postgres(postgres.connect(url)?)
+  }
+  if url.starts_with("mysql://") or url.starts_with("mariadb://") {
+    return Mysql(mysql.connect(url)?)
+  }
+
+  Invalid("migrate: the address starts with postgres://, postgresql://, mysql:// or mariadb:// (set DATABASE_URL), not \"{before(url, "://")}\"")
+}
+
+// ================================================================ migrations
+
+// What a migration runs: SQL statements, or BinX functions (see `code`).
+enum Body {
+  Sql(up: List[String], down: List[String])
+  Code(up: fn(Db) -> !, down: fn(Db) -> !)
+}
+
+// One migration: its version, its name, and what it runs each way.
+type Migration {
+  version: Int
+  name: String
+
+  // Its file's name without `.sql` (`0001_create_cities`), or the version
+  // and name joined for one made in code: how messages name it.
+  label: String
+
+  // The file it came from; "" when it's written in the program.
+  path: String
+
+  body: Body
+
+  // Whether it has a down section: one without can't be rolled back.
+  reversible: Bool
+
+  // Whether it runs inside a transaction (`-- migrate: no transaction`
+  // turns it off, for CREATE INDEX CONCURRENTLY and the like).
+  transaction: Bool
+
+  // SHA-256 of its text, to notice a file edited after it was applied.
+  checksum: String
+
+  // The check's rules this migration allows (`-- migrate: allow ...`).
+  allowed: List[String]
+
+  // Its up statements ([] for one written in BinX).
+  fn up_statements(self) -> List[String] {
+    match self.body {
+      Sql(up, _) -> up
+      Code(_, _) -> []
+    }
+  }
+
+  fn down_statements(self) -> List[String] {
+    match self.body {
+      Sql(_, down) -> down
+      Code(_, _) -> []
+    }
+  }
+}
+
+/*
+  Every migration in a folder: the files named `<version>_<name>.sql`,
+  sorted by version (as numbers, so 10 comes after 9). Other files are
+  left alone, except a `.sql` file without a version, which is a mistake.
+  Fails with NotFound when the folder doesn't exist, Invalid when a file
+  can't be read as a migration, and Conflict when two share a version.
+*/
+fn files(dir: String) -> List[Migration]! {
+  if not fs.is_dir(dir) {
+    return NotFound("migrate: no folder \"{dir}\" (create it, or make a first migration with `create`)")
+  }
+
+  var found: List[Migration] = []
+
+  for file in fs.list(dir) {
+    if not file.ends_with(".sql") or file.starts_with(".") {
+      continue
+    }
+
+    let stem = file.slice(0, file.len() - 4)
+    let path = "{dir}/{file}"
+    let version = version_of(stem)
+
+    if version <= 0 {
+      return Invalid("migrate: \"{path}\" isn't named <version>_<name>.sql, like 0001_create_cities.sql or 20261220143000_create_cities.sql", {"file": path})
+    }
+
+    var m = read_text(version, after(stem, "_"), fs.read(path), path)
+    m.label = stem
+    found.push(m)
+  }
+
+  ordered(found)
+}
+
+// A migration written in the program instead of a file, with the same
+// sections a file has: for a program that carries its migrations inside
+// itself (goose's embedded migrations).
+fn inline(version: Int, name: String, text: String) -> Migration! {
+  if version <= 0 {
+    return Invalid("migrate: a migration's version is above 0, not {version}", {"version": "{version}"})
+  }
+
+  read_text(version, name, text, "")
+}
+
+// A migration written in BinX: `up` and `down` get the database (inside the
+// transaction), for changes SQL alone can't make. Give a down that does
+// nothing when there's nothing to undo.
+fn code(version: Int, name: String, up: fn(Db) -> !, down: fn(Db) -> !) -> Migration {
+  Migration(version, name, "{version}_{name}", "", Code(up, down), true, true, "", [])
+}
+
+// Sorts by version, and refuses two migrations with the same one.
+private fn ordered(list: List[Migration]) -> List[Migration]! {
+  let sorted = sort_by_version(list)
+
+  for i in 1..sorted.len() {
+    if sorted[i].version == sorted[i - 1].version {
+      return Conflict("migrate: two migrations have version {sorted[i].version}: {sorted[i - 1].label} and {sorted[i].label} (renumber one, or run `fix`)", {"version": "{sorted[i].version}"})
+    }
+  }
+
+  sorted
+}
+
+// Insertion sort: lists of migrations are short, and it keeps equal
+// versions in order (so the duplicate check names them as listed).
+private fn sort_by_version(list: List[Migration]) -> List[Migration] {
+  var out: List[Migration] = []
+
+  for m in list {
+    var i = out.len()
+    while i > 0 and out[i - 1].version > m.version {
+      i -= 1
+    }
+
+    var next: List[Migration] = []
+    for j in 0..i {
+      next.push(out[j])
+    }
+    next.push(m)
+    for j in i..out.len() {
+      next.push(out[j])
+    }
+    out = next
+  }
+
+  out
+}
+
+// The version at the start of a file's name (`0001_x` gives 1), or 0 when
+// it doesn't start with digits and an underscore.
+private fn version_of(stem: String) -> Int {
+  match stem.find("_") {
+    some(at) -> {
+      let digits = stem.slice(0, at)
+      if at == 0 or at == stem.len() - 1 or not all_digits(digits) {
+        return 0
+      }
+      digits.to_int() ?? 0
+    }
+    none -> 0
+  }
+}
+
+// ================================================================ the parser
+
+/*
+  A migration's text: directives are comment lines starting with
+  `-- migrate:` (any case), so the file stays plain SQL that any tool can
+  read.
+
+    -- migrate: up               the SQL that applies it (required)
+    -- migrate: down             the SQL that undoes it
+    -- migrate: no transaction   run it outside a transaction
+    -- migrate: begin            a statement that contains `;` the splitter
+    -- migrate: end              can't see through (a MySQL procedure)
+    -- migrate: allow <rules>    silence the check's rules, by name
+
+  goose's own directives (`-- +goose Up`, `Down`, `StatementBegin`,
+  `StatementEnd`, `NO TRANSACTION`) are read the same way, so goose's
+  files work as they are.
+*/
+private fn read_text(version: Int, name: String, text: String, path: String) -> Migration! {
+  let place = if path == "" { "migration {version}_{name}" } else { "\"{path}\"" }
+  let lines = text.replace("\r\n", "\n").split("\n")
+
+  var section = ""
+  var up: List[String] = []
+  var down: List[String] = []
+  var seen_up = false
+  var seen_down = false
+  var transaction = true
+  var allowed: List[String] = []
+
+  // Plain lines gather in `pending` until a directive closes them; a
+  // begin...end block gathers whole in `block`.
+  var pending: List[String] = []
+  var block: List[String] = []
+  var in_block = false
+  var block_line = 0
+
+  for n in 0..lines.len() {
+    let line = lines[n]
+    let directive = directive_of(line)
+
+    if directive == "" {
+      if in_block {
+        block.push(line)
+      } else if section == "" {
+        if not is_comment_or_blank(line) {
+          return Invalid("migrate: {place} line {n + 1}: SQL before `-- migrate: up` (every statement goes in the up or the down section)", {"line": "{n + 1}"})
+        }
+      } else {
+        pending.push(line)
+      }
+      continue
+    }
+
+    if directive == "no transaction" {
+      transaction = false
+      continue
+    }
+
+    if directive.starts_with("allow ") {
+      for rule in directive.slice(6, directive.len()).split(",") {
+        let r = rule.trim()
+        if r != "all" and not has_text(RULES, r) {
+          return Invalid("migrate: {place} line {n + 1}: no rule \"{r}\" to allow (all, {RULES.join(", ")})", {"line": "{n + 1}"})
+        }
+        allowed.push(r)
+      }
+      continue
+    }
+
+    if in_block and directive != "end" {
+      return Invalid("migrate: {place} line {n + 1}: `-- migrate: {directive}` inside a begin...end block (close it with `-- migrate: end`)", {"line": "{n + 1}"})
+    }
+
+    if directive == "up" or directive == "down" {
+      if directive == "up" and (seen_up or seen_down) or directive == "down" and (seen_down or not seen_up) {
+        return Invalid("migrate: {place} line {n + 1}: one `-- migrate: up`, then at most one `-- migrate: down`", {"line": "{n + 1}"})
+      }
+
+      let statements = split_statements(pending.join("\n"))
+      if section == "up" {
+        up = joined(up, statements)
+      }
+      pending = []
+      section = directive
+      if directive == "up" {
+        seen_up = true
+      } else {
+        seen_down = true
+      }
+      continue
+    }
+
+    if directive == "begin" {
+      if section == "" {
+        return Invalid("migrate: {place} line {n + 1}: `-- migrate: begin` before `-- migrate: up`", {"line": "{n + 1}"})
+      }
+
+      let statements = split_statements(pending.join("\n"))
+      if section == "up" {
+        up = joined(up, statements)
+      } else {
+        down = joined(down, statements)
+      }
+      pending = []
+      in_block = true
+      block_line = n + 1
+      continue
+    }
+
+    if directive == "end" {
+      if not in_block {
+        return Invalid("migrate: {place} line {n + 1}: `-- migrate: end` without a `-- migrate: begin`", {"line": "{n + 1}"})
+      }
+
+      let statement = without_final_semicolon(block.join("\n").trim())
+      if statement != "" {
+        if section == "up" {
+          up.push(statement)
+        } else {
+          down.push(statement)
+        }
+      }
+      block = []
+      in_block = false
+      continue
+    }
+
+    return Invalid("migrate: {place} line {n + 1}: unknown directive `{line.trim()}` (up, down, no transaction, begin, end, allow)", {"line": "{n + 1}"})
+  }
+
+  if in_block {
+    return Invalid("migrate: {place} line {block_line}: `-- migrate: begin` is never closed by `-- migrate: end`", {"line": "{block_line}"})
+  }
+  if not seen_up {
+    return Invalid("migrate: {place} has no `-- migrate: up` section", {"file": place})
+  }
+
+  let rest = split_statements(pending.join("\n"))
+  if section == "up" {
+    up = joined(up, rest)
+  } else {
+    down = joined(down, rest)
+  }
+
+  Migration(version, name, "{version}_{name}", path, Sql(up, down), seen_down, transaction, checksum_of(text), allowed)
+}
+
+// What a directive line says, in lowercase and with single spaces
+// (`-- migrate: no  Transaction` gives "no transaction"), with goose's
+// spelled ours; "" for any other line.
+private fn directive_of(line: String) -> String {
+  let t = line.trim()
+  if not t.starts_with("--") {
+    return ""
+  }
+
+  let words = t.slice(2, t.len()).trim().lower()
+
+  if words.starts_with("migrate:") {
+    return squeeze(words.slice(8, words.len()))
+  }
+
+  if words.starts_with("+goose ") {
+    return match squeeze(words.slice(7, words.len())) {
+      "up" -> "up"
+      "down" -> "down"
+      "statementbegin" -> "begin"
+      "statementend" -> "end"
+      "no transaction" -> "no transaction"
+      _ -> "unknown"
+    }
+  }
+
+  ""
+}
+
+// A sum of the text, the same whatever the line endings and the spaces at
+// the ends of lines, so git's line-ending settings never make a file look
+// edited.
+private fn checksum_of(text: String) -> String {
+  var lines: List[String] = []
+
+  for line in text.replace("\r\n", "\n").split("\n") {
+    lines.push(trim_end(line))
+  }
+
+  crypto.sha256(lines.join("\n").trim().to_bytes()).hex()
+}
+
+/*
+  Splits SQL into statements at each `;` that isn't inside a string
+  ('...', with '' or \' inside), a quoted name ("..." or `...`), a
+  comment (from -- to the end of the line, or a block comment) or a
+  dollar-quoted body ($$...$$ or $fn$...$fn$, as PostgreSQL functions are
+  written). A statement of nothing but comments is dropped; the others
+  keep their comments and layout.
+*/
+private fn split_statements(sql: String) -> List[String] {
+  var cuts: List[Int] = []
+
+  for p in pieces(sql) {
+    if p.kind == CODE {
+      for i in p.start..p.end {
+        if sql.byte(i) == 59 {
+          cuts.push(i)
+        }
+      }
+    }
+  }
+  cuts.push(sql.len())
+
+  var out: List[String] = []
+  var start = 0
+
+  for cut in cuts {
+    let text = sql.slice(start, cut).trim()
+    if tokens(text).len() > 0 {
+      out.push(text)
+    }
+    start = cut + 1
+  }
+
+  out
+}
+
+// What a stretch of SQL is: code, a string (or dollar-quoted body), a
+// quoted name, or a comment.
+let CODE = 0
+let TEXT = 1
+let NAME = 2
+let NOTE = 3
+
+type Piece {
+  kind: Int
+  start: Int
+  end: Int
+}
+
+// The SQL cut into pieces, by what each is. Only CODE pieces can hold a
+// `;` that ends a statement, or words the check reads.
+private fn pieces(sql: String) -> List[Piece] {
+  let n = sql.len()
+  var out: List[Piece] = []
+  var start = 0
+  var i = 0
+
+  while i < n {
+    let c = sql.byte(i)
+    let next = if i + 1 < n { sql.byte(i + 1) } else { 0 }
+    var end = -1
+    var kind = CODE
+
+    if c == 39 {
+      end = quoted_end(sql, i, c, true)
+      kind = TEXT
+    } else if c == 34 or c == 96 {
+      end = quoted_end(sql, i, c, false)
+      kind = NAME
+    } else if c == 45 and next == 45 {
+      end = found_or(sql, i, "\n", 0)
+      kind = NOTE
+    } else if c == 47 and next == 42 {
+      end = found_or(sql, i + 2, "*/", 2)
+      kind = NOTE
+    } else if c == 36 {
+      let tag = dollar_tag(sql, i)
+      if tag != "" {
+        end = found_or(sql, i + tag.len(), tag, tag.len())
+        kind = TEXT
+      }
+    }
+
+    if end < 0 {
+      i += 1
+      continue
+    }
+
+    if i > start {
+      out.push(Piece(CODE, start, i))
+    }
+    out.push(Piece(kind, i, end))
+    i = end
+    start = end
+  }
+
+  if n > start {
+    out.push(Piece(CODE, start, n))
+  }
+  out
+}
+
+// Where a quoted string or name that starts at `at` ends (just after its
+// closing quote). A doubled quote stays inside; so does one after a
+// backslash, in strings (MySQL, and PostgreSQL's E'...'). Unclosed: the end.
+private fn quoted_end(sql: String, at: Int, quote: Int, backslash: Bool) -> Int {
+  let n = sql.len()
+  var j = at + 1
+
+  while j < n {
+    let b = sql.byte(j)
+    if backslash and b == 92 {
+      j += 2
+      continue
+    }
+    if b == quote {
+      if j + 1 < n and sql.byte(j + 1) == quote {
+        j += 2
+        continue
+      }
+      return j + 1
+    }
+    j += 1
+  }
+
+  n
+}
+
+// Where `what` is found from `from`, plus `extra`; the end of the text
+// when it never is.
+private fn found_or(sql: String, from: Int, what: String, extra: Int) -> Int {
+  match sql.slice(from, sql.len()).find(what) {
+    some(at) -> from + at + extra
+    none -> sql.len()
+  }
+}
+
+// The tag of a dollar quote starting at `at` ($$, $body$), or "" when the
+// `$` starts none: a parameter ($1), or a `$` inside a name.
+private fn dollar_tag(sql: String, at: Int) -> String {
+  let n = sql.len()
+
+  if at > 0 and word_byte(sql.byte(at - 1)) {
+    return ""
+  }
+  if at + 1 < n and is_digit(sql.byte(at + 1)) {
+    return ""
+  }
+
+  var j = at + 1
+  while j < n and word_byte(sql.byte(j)) {
+    j += 1
+  }
+
+  if j < n and sql.byte(j) == 36 {
+    return sql.slice(at, j + 1)
+  }
+  ""
+}
+
+/*
+  The words of a statement, as the check reads them: comments gone,
+  strings as '', quoted names without their quotes, lowercase, and
+  parentheses and commas as words of their own:
+
+    ALTER TABLE "Cities" ADD COLUMN note text DEFAULT 'x, y';
+    alter table cities add column note text default '' ;
+*/
+private fn tokens(sql: String) -> List[String] {
+  var parts: List[String] = []
+
+  for p in pieces(sql) {
+    if p.kind == CODE {
+      parts.push(sql.slice(p.start, p.end).lower())
+    } else if p.kind == TEXT {
+      parts.push(" '' ")
+    } else if p.kind == NAME and p.end - p.start >= 2 {
+      parts.push(sql.slice(p.start + 1, p.end - 1).lower().replace(" ", "_"))
+    } else {
+      parts.push(" ")
+    }
+  }
+
+  let text = parts.join("").replace("(", " ( ").replace(")", " ) ").replace(",", " , ").replace(";", " ; ")
+  let words = squeeze(text)
+
+  if words == "" {
+    return []
+  }
+  words.split(" ")
+}
+
+// ================================================================ the check
+
+/*
+  Warnings about changes that would lock a busy table, or break the
+  version of the program still running while a deploy goes out. Each rule
+  has a name, to allow it in one file:
+
+    -- migrate: allow index-not-concurrent, rename
+
+  A table created in the same migration is never warned about: nobody else
+  is using it yet.
+*/
+let RULES: List[String] = ["index-not-concurrent", "drop-index-not-concurrent", "concurrently-in-transaction", "not-null-without-default", "volatile-default", "unique-constraint", "foreign-key-validation", "check-validation", "column-type-change", "set-not-null", "drop-column", "rename", "refresh-not-concurrent", "table-rewrite"]
+
+// One thing the check found in a migration.
+type Warning {
+  version: Int
+  label: String
+  rule: String
+  message: String
+  statement: String
+
+  // As the command prints it: the migration, the problem, the rule, and the
+  // start of the statement.
+  fn text(self) -> String {
+    "{self.label}: {self.message} [{self.rule}]\n    {cut(squeeze(self.statement), 100)}"
+  }
+}
+
+type Finding {
+  rule: String
+  message: String
+}
+
+// The check, on every migration's up section, for one kind of database.
+fn lint(migrations: List[Migration], dialect: Dialect) -> List[Warning] {
+  var out: List[Warning] = []
+
+  for m in migrations {
+    for w in lint_one(m, dialect) {
+      out.push(w)
+    }
+  }
+
+  out
+}
+
+private fn lint_one(m: Migration, dialect: Dialect) -> List[Warning] {
+  var out: List[Warning] = []
+
+  if has_text(m.allowed, "all") {
+    return out
+  }
+
+  let statements = m.up_statements()
+
+  // Tables this migration creates: changing them locks nobody.
+  var created: List[String] = []
+  for s in statements {
+    let w = tokens(s)
+    if w.len() > 2 and w[0] == "create" and (w[1] == "table" or w[2] == "table") {
+      created.push(name_at(w, if w[1] == "table" { 2 } else { 3 }))
+    }
+  }
+
+  for s in statements {
+    for f in findings(dialect, s, created, m.transaction) {
+      if not has_text(m.allowed, f.rule) {
+        out.push(Warning(m.version, m.label, f.rule, f.message, s))
+      }
+    }
+  }
+
+  out
+}
+
+// What the check finds in one statement.
+private fn findings(dialect: Dialect, statement: String, created: List[String], transaction: Bool) -> List[Finding] {
+  let words = tokens(statement)
+  let s = " {words.join(" ")} "
+  let pg = is_postgres(dialect)
+  let concurrently = s.contains(" concurrently ")
+  var out: List[Finding] = []
+
+  if pg and transaction and concurrently {
+    out.push(Finding("concurrently-in-transaction", "PostgreSQL refuses CONCURRENTLY inside a transaction: add `-- migrate: no transaction` to this migration"))
+  }
+
+  if s.starts_with(" create index ") or s.starts_with(" create unique index ") {
+    if pg and not concurrently and not has_text(created, index_table(words)) {
+      out.push(Finding("index-not-concurrent", "CREATE INDEX blocks every write to the table until the index is built: use CREATE INDEX CONCURRENTLY, in a migration with `-- migrate: no transaction`"))
+    }
+    return out
+  }
+
+  if pg and s.starts_with(" drop index ") and not concurrently {
+    out.push(Finding("drop-index-not-concurrent", "DROP INDEX blocks every read and write of the table while it waits for its lock: use DROP INDEX CONCURRENTLY, in a migration with `-- migrate: no transaction`"))
+  }
+
+  if pg and s.starts_with(" refresh materialized view ") and not concurrently {
+    out.push(Finding("refresh-not-concurrent", "REFRESH MATERIALIZED VIEW blocks every read of the view until it ends: use REFRESH MATERIALIZED VIEW CONCURRENTLY (the view needs a unique index)"))
+  }
+
+  if s.starts_with(" vacuum full ") or s.starts_with(" cluster ") or s.starts_with(" optimize table ") {
+    out.push(Finding("table-rewrite", "this rewrites the whole table while blocking every read and write of it: run it by hand at a quiet hour, not in a deploy"))
+  }
+
+  if s.starts_with(" rename table ") {
+    out.push(Finding("rename", RENAME))
+  }
+
+  if s.starts_with(" alter table ") {
+    let at = name_position(words, 2)
+    if not has_text(created, name_at(words, 2)) {
+      for action in actions(words, at + 1) {
+        for f in action_findings(pg, action) {
+          out.push(f)
+        }
+      }
+    }
+  }
+
+  out
+}
+
+let RENAME = "renaming breaks the version of the program still running during the deploy: add the new name, copy, switch the code over, and drop the old one later"
+
+// What the check finds in one action of an ALTER TABLE (" add column ... ").
+private fn action_findings(pg: Bool, a: String) -> List[Finding] {
+  var out: List[Finding] = []
+
+  if a.starts_with(" add ") and not starts_with_any(a, [" add constraint ", " add index ", " add key ", " add unique ", " add primary ", " add foreign ", " add check ", " add fulltext ", " add spatial ", " add partition "]) {
+    let filled = a.contains(" default ") or contains_any(a, [" generated ", " serial ", " bigserial ", " smallserial ", " auto_increment "])
+    if a.contains(" not null ") and not filled {
+      out.push(Finding("not-null-without-default", "a NOT NULL column without a DEFAULT: PostgreSQL refuses it on a table with rows, and MySQL fills them with 0 or ''. Give it a default, or add it nullable, fill it, then make it NOT NULL"))
+    }
+    if pg and a.contains(" default ") and contains_any(a, [" random ( ", " clock_timestamp ( ", " gen_random_uuid ( ", " uuid_generate_v1 ( ", " uuid_generate_v4 ( ", " timeofday ( ", " nextval ( "]) {
+      out.push(Finding("volatile-default", "a default that changes on every row (random, clock_timestamp, a uuid, nextval) rewrites the whole table while blocking it: add the column without it, then fill it in batches"))
+    }
+    if pg and contains_any(a, [" unique ", " primary key "]) {
+      out.push(Finding("unique-constraint", UNIQUE))
+    }
+    return out
+  }
+
+  if a.starts_with(" add ") and a.contains(" foreign key ") and not a.contains(" not valid ") {
+    out.push(Finding("foreign-key-validation", "adding a foreign key reads every row while it blocks writes to both tables: on PostgreSQL add it NOT VALID, then VALIDATE CONSTRAINT in a later migration"))
+  }
+
+  if pg and a.starts_with(" add ") and a.contains(" check ") and not a.contains(" not valid ") {
+    out.push(Finding("check-validation", "adding a CHECK reads every row while it blocks writes: add it NOT VALID, then VALIDATE CONSTRAINT in a later migration"))
+  }
+
+  if pg and a.starts_with(" add ") and contains_any(a, [" unique ", " primary key "]) and not a.contains(" using index ") {
+    out.push(Finding("unique-constraint", UNIQUE))
+  }
+
+  if pg and a.starts_with(" alter ") and a.contains(" type ") or not pg and starts_with_any(a, [" modify ", " change "]) {
+    out.push(Finding("column-type-change", "changing a column's type rewrites the whole table while blocking it (making a varchar longer is the usual exception): add a new column, fill it, and switch over"))
+  }
+
+  if pg and a.starts_with(" alter ") and a.contains(" set not null ") {
+    out.push(Finding("set-not-null", "SET NOT NULL reads every row while it blocks the table: first add CHECK (column IS NOT NULL) NOT VALID and validate it, and PostgreSQL 12+ then skips the read"))
+  }
+
+  if a.starts_with(" drop column ") {
+    out.push(Finding("drop-column", "the version of the program still running during the deploy may read this column: stop using it in the code first, deploy, then drop it"))
+  }
+
+  if a.starts_with(" rename ") and not starts_with_any(a, [" rename index ", " rename key ", " rename constraint "]) {
+    out.push(Finding("rename", RENAME))
+  }
+
+  out
+}
+
+let UNIQUE = "a UNIQUE or PRIMARY KEY constraint builds its index while blocking writes: CREATE UNIQUE INDEX CONCURRENTLY first, then ADD CONSTRAINT ... USING INDEX"
+
+// The actions of an ALTER TABLE, from word `from`, split at the commas
+// outside parentheses, each as " words ".
+private fn actions(words: List[String], from: Int) -> List[String] {
+  var out: List[String] = []
+  var current: List[String] = []
+  var depth = 0
+
+  for i in from..words.len() {
+    let w = words[i]
+    if w == "(" {
+      depth += 1
+    } else if w == ")" {
+      depth -= 1
+    }
+
+    if w == "," and depth == 0 {
+      out.push(" {current.join(" ")} ")
+      current = []
+    } else if w != ";" {
+      current.push(w)
+    }
+  }
+
+  if current.len() > 0 {
+    out.push(" {current.join(" ")} ")
+  }
+  out
+}
+
+// Where a table's name is, from word `at`: past ONLY and IF (NOT) EXISTS.
+private fn name_position(words: List[String], at: Int) -> Int {
+  var i = at
+  while i < words.len() - 1 and has_text(["only", "if", "not", "exists"], words[i]) {
+    i += 1
+  }
+  i
+}
+
+// The table named from word `at`, without its schema.
+private fn name_at(words: List[String], at: Int) -> String {
+  let i = name_position(words, at)
+  if i >= words.len() {
+    return ""
+  }
+
+  let parts = words[i].split(".")
+  parts[parts.len() - 1]
+}
+
+// The table a CREATE INDEX is on.
+private fn index_table(words: List[String]) -> String {
+  for i in 0..words.len() {
+    if words[i] == "on" {
+      return name_at(words, i + 1)
+    }
+  }
+  ""
+}
+
+private fn is_postgres(dialect: Dialect) -> Bool {
+  match dialect {
+    PostgreSQL -> true
+    MySQL -> false
+  }
+}
+
+// ================================================================ the migrator
+
+// One migration run (or, with `pretend`, shown) one way.
+type Done {
+  version: Int
+  name: String
+  label: String
+
+  // "up" or "down"; "drop" for what `fresh` empties.
+  direction: String
+
+  ms: Int
+  statements: List[String]
+}
+
+// Where one migration stands, for `status`.
+type Status {
+  version: Int
+  name: String
+  label: String
+
+  /*
+    "applied", "pending", "out of order" (pending, and older than the
+    newest applied one), "changed" (applied, and its file was edited
+    since), or "gone" (applied, and its file is no longer there).
+  */
+  state: String
+
+  // The batch it was applied in (0 when it wasn't), and when, as
+  // "2026-12-20T14:30:00Z" ("" when it wasn't).
+  batch: Int
+  applied_at: String
+}
+
+// A row of the migrations table.
+type Applied {
+  version: Int
+  name: String
+  batch: Int
+  checksum: String
+  applied_at: String
+}
+
+// One migration to run, one way.
+type Move {
+  migration: Migration
+  up: Bool
+}
+
+// What a command does, in order: `refresh` is everything back, then
+// everything forward.
+enum Action {
+  Forward(count: Int, to: Int)
+  Back(count: Int, to: Int)
+  Batches(count: Int)
+  Steps(count: Int)
+  Redo
+  Wipe
+}
+
+/*
+  The migrations of one program, and the database they go to.
+
+    let m = migrate.new(db, migrate.files("migrations"))
+      .with_table("schema_migrations")
+      .with_lock_timeout(5_000)
+
+    m.up()
+
+  Every setting gives a changed copy; the commands (up, down, rollback...)
+  give what they ran, oldest first, and print each as it goes unless
+  `quiet`.
+*/
+type Migrator {
+  db: Db
+  migrations: List[Migration]
+  table: String
+  out_of_order: Bool
+  changed_ok: Bool
+  forced: Bool
+  pretending: Bool
+  silent: Bool
+  strict_check: Bool
+  lock_wait: Int
+  lock_timeout: Int
+  env_name: String
+
+  // --------------------------------------------------------- settings
+
+  // The table that records the migrations (binx_migrations by default):
+  // letters, digits and _, starting with a letter or _.
+  fn with_table(self, name: String) -> Migrator {
+    var m = self
+    m.table = name
+    m
+  }
+
+  // Apply migrations older than the newest applied one, instead of failing
+  // (goose's allow-missing: branches merged in another order).
+  fn allow_out_of_order(self) -> Migrator {
+    var m = self
+    m.out_of_order = true
+    m
+  }
+
+  // Go on when an applied migration's file was edited since.
+  fn allow_changed(self) -> Migrator {
+    var m = self
+    m.changed_ok = true
+    m
+  }
+
+  // Let a command that undoes migrations run in production.
+  fn force(self) -> Migrator {
+    var m = self
+    m.forced = true
+    m
+  }
+
+  // Print the SQL each command would run, and run nothing.
+  fn pretend(self) -> Migrator {
+    var m = self
+    m.pretending = true
+    m
+  }
+
+  // Print nothing (the commands still give what they ran).
+  fn quiet(self) -> Migrator {
+    var m = self
+    m.silent = true
+    m
+  }
+
+  // Refuse to apply migrations the check warns about.
+  fn strict(self) -> Migrator {
+    var m = self
+    m.strict_check = true
+    m
+  }
+
+  // How long to wait for another server's migrations to finish (10
+  // minutes by default) before failing with Unavailable.
+  fn with_lock_wait(self, ms: Int) -> Migrator {
+    var m = self
+    m.lock_wait = ms
+    m
+  }
+
+  // How long a schema change may wait for its table's lock (PostgreSQL's
+  // lock_timeout, MySQL's lock_wait_timeout) before failing, instead of
+  // making every query on that table wait behind it. 0: the server's own.
+  fn with_lock_timeout(self, ms: Int) -> Migrator {
+    var m = self
+    m.lock_timeout = ms
+    m
+  }
+
+  // The environment: "production" (or "prod") makes the commands that undo
+  // migrations need `force`. APP_ENV, or else BINX_ENV, by default.
+  fn environment(self, name: String) -> Migrator {
+    var m = self
+    m.env_name = name
+    m
+  }
+
+  // --------------------------------------------------------- commands
+
+  // Applies every pending migration (goose's up, Laravel's migrate).
+  fn up(self) -> List[Done]! {
+    self.perform("up", [Forward(-1, 0)], false)
+  }
+
+  // Applies the next pending migration only.
+  fn up_by_one(self) -> List[Done]! {
+    self.perform("up-by-one", [Forward(1, 0)], false)
+  }
+
+  // Applies the pending migrations up to `version`, included.
+  fn up_to(self, version: Int) -> List[Done]! {
+    self.perform("up-to", [Forward(-1, version)], false)
+  }
+
+  // Rolls back the newest applied migration (goose's down).
+  fn down(self) -> List[Done]! {
+    self.perform("down", [Back(1, 0)], true)
+  }
+
+  // Rolls back every migration newer than `version` (0: all of them).
+  fn down_to(self, version: Int) -> List[Done]! {
+    self.perform("down-to", [Back(-1, version)], true)
+  }
+
+  // Rolls back the newest migration and applies it again.
+  fn redo(self) -> List[Done]! {
+    self.perform("redo", [Redo], true)
+  }
+
+  // Rolls back every applied migration.
+  fn reset(self) -> List[Done]! {
+    self.perform("reset", [Back(-1, 0)], true)
+  }
+
+  // Rolls back the last batch: everything the last `up` applied
+  // (Laravel's migrate:rollback).
+  fn rollback(self) -> List[Done]! {
+    self.perform("rollback", [Batches(1)], true)
+  }
+
+  // Rolls back the last `count` migrations, newest first, whatever their
+  // batch (Laravel's migrate:rollback --step).
+  fn rollback_steps(self, count: Int) -> List[Done]! {
+    self.perform("rollback", [Steps(count)], true)
+  }
+
+  // Rolls back everything, then applies everything (Laravel's
+  // migrate:refresh).
+  fn refresh(self) -> List[Done]! {
+    self.perform("refresh", [Back(-1, 0), Forward(-1, 0)], true)
+  }
+
+  // Rolls back the last `count` migrations, then applies everything
+  // pending (migrate:refresh --step).
+  fn refresh_steps(self, count: Int) -> List[Done]! {
+    self.perform("refresh", [Steps(count), Forward(-1, 0)], true)
+  }
+
+  /*
+    Drops every table, view, sequence, type and function of the schema
+    (PostgreSQL's current one) or database (MySQL), without running any
+    down section, then applies everything (Laravel's migrate:fresh). For
+    development and tests: it deletes all the data.
+  */
+  fn fresh(self) -> List[Done]! {
+    self.perform("fresh", [Wipe, Forward(-1, 0)], true)
+  }
+
+  // Creates the migrations table if it isn't there (migrate:install). The
+  // other commands create it when they need it.
+  fn install(self) -> ! {
+    self.perform("install", [], false)
+  }
+
+  // Every migration, applied or not, by version; then those applied whose
+  // file is gone. Reads only: no lock, no table created.
+  fn status(self) -> List[Status]! {
+    let applied = self.read_if_there(self.db)
+    let newest = newest_version(applied)
+    var out: List[Status] = []
+
+    for m in self.migrations {
+      match find_applied(applied, m.version) {
+        some(a) -> {
+          let state = if is_changed(m, a) { "changed" } else { "applied" }
+          out.push(Status(m.version, m.name, m.label, state, a.batch, a.applied_at))
+        }
+        none -> {
+          let state = if m.version < newest { "out of order" } else { "pending" }
+          out.push(Status(m.version, m.name, m.label, state, 0, ""))
+        }
+      }
+    }
+
+    for a in applied {
+      if not has_migration(self.migrations, a.version) {
+        out.push(Status(a.version, a.name, "{a.version}_{a.name}", "gone", a.batch, a.applied_at))
+      }
+    }
+
+    sort_statuses(out)
+  }
+
+  // The newest applied version (goose's version), 0 when none is.
+  fn version(self) -> Int! {
+    newest_version(self.read_if_there(self.db))
+  }
+
+  // The check, on the migrations not applied yet.
+  fn check(self) -> List[Warning]! {
+    let applied = self.read_if_there(self.db)
+    var pending: List[Migration] = []
+
+    for m in self.migrations {
+      if not has_applied(applied, m.version) {
+        pending.push(m)
+      }
+    }
+
+    lint(pending, self.db.dialect())
+  }
+
+  // --------------------------------------------------------- running
+
+  /*
+    Every command goes through here: the production guard, then (unless
+    pretending) one connection, the lock, the table, and the actions in
+    order. The lock is always given back, whatever fails.
+  */
+  private fn perform(self, command: String, steps: List[Action], undoes: Bool) -> List[Done]! {
+    if not valid_name(self.table) {
+      return Invalid("migrate: the table's name is letters, digits and _ (starting with a letter or _), up to 63 of them, not \"{self.table}\"", {"table": self.table})
+    }
+
+    if undoes and is_production(self.env_name) and not self.forced and not self.pretending {
+      return Forbidden("migrate: `{command}` undoes migrations, and this is production ({self.env_name}): run it with force() (--force) if you mean it, or pretend() (--pretend) to see what it would do")
+    }
+
+    if self.pretending {
+      return self.carry_out(self.db, steps, self.read_if_there(self.db))
+    }
+
+    let session = self.db.pin()
+    let db = session.db
+    self.lock(db) catch e {
+      session.unpin()
+      return e
+    }
+
+    let done = self.locked(db, steps) catch e {
+      self.finish(session)
+      return e
+    }
+
+    self.finish(session)
+    done
+  }
+
+  private fn locked(self, db: Db, steps: List[Action]) -> List[Done]! {
+    if self.lock_timeout > 0 {
+      db.run(db.dialect().set_lock_timeout(self.lock_timeout))
+    }
+
+    db.run(db.dialect().create_table(self.table))
+    self.carry_out(db, steps, self.read_applied(db))
+  }
+
+  // Puts the connection back as it was: the server's lock timeout, the
+  // lock given back, a borrowed connection returned. Failures here are
+  // ignored: the server drops the lock with the connection anyway.
+  private fn finish(self, session: Session) {
+    let db = session.db
+
+    if self.lock_timeout > 0 {
+      db.run(db.dialect().reset_lock_timeout()) catch ignored {}
+    }
+    db.value(db.dialect().unlock(), [self.table]) catch ignored {}
+    session.unpin()
+  }
+
+  // Takes the lock, trying again until `lock_wait` runs out.
+  private fn lock(self, db: Db) -> ! {
+    let d = db.dialect()
+    let deadline = time.now_ms() + self.lock_wait
+    var told = false
+
+    while true {
+      let got = db.value(d.try_lock(), [self.table])
+      if got == "t" or got == "1" {
+        return
+      }
+
+      if time.now_ms() >= deadline {
+        return Unavailable("migrate: another server is running migrations on this database, and they didn't finish within {self.lock_wait} ms (with_lock_wait sets how long to wait)")
+      }
+
+      if not told and not self.silent {
+        print("migrate: waiting for another server's migrations to finish")
+        told = true
+      }
+      time.sleep(100)
+    }
+  }
+
+  // The actions, one after the other, keeping the list of applied
+  // migrations up to date as they go (so pretending plans the same way).
+  private fn carry_out(self, db: Db, steps: List[Action], applied: List[Applied]) -> List[Done]! {
+    var known = applied
+    var done: List[Done] = []
+
+    for action in steps {
+      match action {
+        Wipe -> {
+          done.push(self.wipe(db))
+          known = []
+          if not self.pretending {
+            db.run(db.dialect().create_table(self.table))
+          }
+        }
+        _ -> {
+          // Each action's migrations make one batch: after `refresh`
+          // rolled everything back, the next batch is 1 again.
+          let batch = last_batch(known) + 1
+
+          for move in self.plan(action, known, db.dialect()) {
+            done.push(self.step(db, move, batch))
+            known = if move.up { with_applied(known, Applied(move.migration.version, move.migration.name, batch, move.migration.checksum, "")) } else { without_applied(known, move.migration.version) }
+          }
+        }
+      }
+    }
+
+    done
+  }
+
+  // Which migrations an action runs, and which way, checked before any of
+  // them runs: a rollback that would stop halfway never starts.
+  private fn plan(self, action: Action, known: List[Applied], dialect: Dialect) -> List[Move]! {
+    var moves: List[Move] = []
+
+    match action {
+      Forward(count, to) -> {
+        let pending = self.pending(known, to)
+        for m in pending {
+          if count < 0 or moves.len() < count {
+            moves.push(Move(m, true))
+          }
+        }
+        self.warn(moves, dialect)
+      }
+      Back(count, to) -> {
+        var i = known.len() - 1
+        while i >= 0 and (count < 0 or moves.len() < count) and known[i].version > to {
+          moves.push(Move(self.reversible(known[i]), false))
+          i -= 1
+        }
+      }
+      Batches(count) -> {
+        let last = last_batch(known)
+        for a in newest_first(known) {
+          if a.batch > last - count {
+            moves.push(Move(self.reversible(a), false))
+          }
+        }
+      }
+      Steps(count) -> {
+        for a in newest_first(known) {
+          if moves.len() < count {
+            moves.push(Move(self.reversible(a), false))
+          }
+        }
+      }
+      Redo -> {
+        if known.len() > 0 {
+          let m = self.reversible(known[known.len() - 1])
+          moves.push(Move(m, false))
+          moves.push(Move(m, true))
+        }
+      }
+      Wipe -> {}
+    }
+
+    moves
+  }
+
+  // The migrations not applied yet, up to `to` (0: all), refusing to go on
+  // when an applied one was edited or a pending one is older than the
+  // newest applied, unless allowed.
+  private fn pending(self, known: List[Applied], to: Int) -> List[Migration]! {
+    var changed: List[String] = []
+    var late: List[String] = []
+    var out: List[Migration] = []
+    let newest = newest_version(known)
+
+    for m in self.migrations {
+      match find_applied(known, m.version) {
+        some(a) -> {
+          if is_changed(m, a) {
+            changed.push(m.label)
+          }
+        }
+        none -> {
+          if to <= 0 or m.version <= to {
+            out.push(m)
+            if m.version < newest {
+              late.push(m.label)
+            }
+          }
+        }
+      }
+    }
+
+    if changed.len() > 0 and not self.changed_ok {
+      return Conflict("migrate: applied migrations were edited since: {changed.join(", ")}. Put them back as they were and make a new migration for the change, or allow it with allow_changed() (--allow-changed)", {"migrations": changed.join(",")})
+    }
+
+    if late.len() > 0 and not self.out_of_order {
+      return Conflict("migrate: {late.join(", ")} never ran, and {self.label_of(newest)} (newer) already did. Apply them anyway with allow_out_of_order() (--allow-out-of-order), or renumber them after it", {"migrations": late.join(",")})
+    }
+
+    out
+  }
+
+  // The check, before migrations run: printed, or a failure with strict.
+  private fn warn(self, moves: List[Move], dialect: Dialect) -> ! {
+    var migrations: List[Migration] = []
+    for move in moves {
+      migrations.push(move.migration)
+    }
+
+    let warnings = lint(migrations, dialect)
+    if warnings.len() == 0 {
+      return
+    }
+
+    var lines: List[String] = []
+    for w in warnings {
+      lines.push(w.text())
+    }
+
+    if self.strict_check {
+      return Invalid("migrate: the check found {warnings.len()} problem(s), and strict() is on:\n{lines.join("\n")}\n(allow one in its file with `-- migrate: allow <rule>`)", {"warnings": "{warnings.len()}"})
+    }
+
+    if not self.silent {
+      print("migrate: warning: {lines.join("\nmigrate: warning: ")}")
+    }
+  }
+
+  // The migration of an applied row, if it can be rolled back.
+  private fn reversible(self, a: Applied) -> Migration! {
+    for m in self.migrations {
+      if m.version == a.version {
+        if not m.reversible {
+          return Conflict("migrate: {m.label} has no `-- migrate: down` section, so it can't be rolled back", {"migration": m.label})
+        }
+        return m
+      }
+    }
+
+    NotFound("migrate: version {a.version} ({a.name}) is applied, but its migration is gone, so it can't be rolled back: put its file back", {"version": "{a.version}"})
+  }
+
+  private fn label_of(self, version: Int) -> String {
+    for m in self.migrations {
+      if m.version == version {
+        return m.label
+      }
+    }
+    "version {version}"
+  }
+
+  /*
+    One migration, one way: its statements in order, then its row in the
+    table, all in one transaction unless it says `no transaction`. A
+    failure rolls the transaction back and says which statement failed.
+  */
+  private fn step(self, db: Db, move: Move, batch: Int) -> Done! {
+    let m = move.migration
+    let direction = if move.up { "up" } else { "down" }
+    let statements = if move.up { m.up_statements() } else { m.down_statements() }
+
+    if self.pretending {
+      if not self.silent {
+        print(shown(m, direction, statements))
+      }
+      return Done(m.version, m.name, m.label, direction, 0, statements)
+    }
+
+    let started = time.now_ms()
+
+    if m.transaction {
+      db.run("begin")
+    }
+
+    self.change(db, move, statements, batch) catch e {
+      if m.transaction {
+        db.run("rollback") catch ignored {}
+      }
+      return e
+    }
+
+    if m.transaction {
+      db.run("commit")
+    }
+
+    let ms = time.now_ms() - started
+    if not self.silent {
+      print("migrate: {direction} {m.label} ({ms} ms)")
+    }
+
+    Done(m.version, m.name, m.label, direction, ms, statements)
+  }
+
+  private fn change(self, db: Db, move: Move, statements: List[String], batch: Int) -> ! {
+    let m = move.migration
+    let direction = if move.up { "up" } else { "down" }
+
+    match m.body {
+      Sql(_, _) -> {
+        for i in 0..statements.len() {
+          db.run(statements[i]) catch e {
+            return failed_at(e, m, direction, i + 1, statements, db.dialect())
+          }
+        }
+      }
+      Code(up, down) -> {
+        let work = if move.up { up } else { down }
+        work(db) catch e {
+          var out = e
+          out.message = "migrate: {m.label} ({direction}) failed: {e.message}"
+          out.fields["migration"] = m.label
+          return out
+        }
+      }
+    }
+
+    let d = db.dialect()
+    let sql = if move.up { d.record(self.table) } else { d.forget(self.table) }
+    let values: List[String?] = if move.up { ["{m.version}", m.name, "{batch}", m.checksum] } else { ["{m.version}"] }
+
+    db.exec(sql, values)
+  }
+
+  // Empties the schema or database, for `fresh`.
+  private fn wipe(self, db: Db) -> Done! {
+    let d = db.dialect()
+    var statements = d.before_drops()
+
+    for row in db.rows(d.drops(), []) {
+      statements.push(row[0] ?? "")
+    }
+    for s in d.after_drops() {
+      statements.push(s)
+    }
+
+    if self.pretending {
+      if not self.silent {
+        print("-- fresh: drop everything\n{statements.join(";\n")};")
+      }
+    } else {
+      for s in statements {
+        db.run(s)
+      }
+      if not self.silent {
+        print("migrate: dropped everything ({statements.len()} statements)")
+      }
+    }
+
+    Done(0, "fresh", "fresh", "drop", 0, statements)
+  }
+
+  private fn read_if_there(self, db: Db) -> List[Applied]! {
+    if db.value(db.dialect().table_exists(), [self.table]) == "0" {
+      return []
+    }
+    self.read_applied(db)
+  }
+
+  private fn read_applied(self, db: Db) -> List[Applied]! {
+    var out: List[Applied] = []
+
+    for row in db.rows(db.dialect().applied(self.table), []) {
+      out.push(Applied((row[0] ?? "").to_int() ?? 0, row[1] ?? "", (row[2] ?? "").to_int() ?? 0, row[3] ?? "", row[4] ?? ""))
+    }
+
+    out
+  }
+}
+
+// The migrations of a program, for a database. Fails with Conflict when two
+// share a version.
+fn new(db: Db, migrations: List[Migration]) -> Migrator! {
+  let env_name = env.get("APP_ENV") ?? env.get("BINX_ENV") ?? ""
+  Migrator(db, ordered(migrations), "binx_migrations", false, false, false, false, false, false, 600_000, 0, env_name)
+}
+
+// What pretend prints for one migration.
+private fn shown(m: Migration, direction: String, statements: List[String]) -> String {
+  match m.body {
+    Sql(_, _) -> {
+      if statements.len() == 0 {
+        return "-- {m.label}: {direction} (nothing to run)"
+      }
+      "-- {m.label}: {direction}\n{statements.join(";\n")};"
+    }
+    Code(_, _) -> "-- {m.label}: {direction} (BinX code)"
+  }
+}
+
+// A statement's failure, saying which migration and statement it was,
+// with the database's kind and fields kept.
+private fn failed_at(e: Error, m: Migration, direction: String, n: Int, statements: List[String], dialect: Dialect) -> Error {
+  var out = e
+  var note = ""
+
+  if n > 1 and (not m.transaction or not dialect.transactional_ddl()) {
+    note = if m.transaction { " (statements 1 to {n - 1} stay done: {dialect.name()} commits each schema change at once)" } else { " (statements 1 to {n - 1} stay done: it runs without a transaction)" }
+  }
+
+  out.message = "migrate: {m.label} ({direction}) failed at statement {n} of {statements.len()}: {e.message}{note}"
+  out.fields["migration"] = m.label
+  out.fields["statement"] = statements[n - 1]
+  out
+}
+
+private fn is_changed(m: Migration, a: Applied) -> Bool {
+  m.checksum != "" and a.checksum != "" and m.checksum != a.checksum
+}
+
+private fn is_production(name: String) -> Bool {
+  let n = name.lower()
+  n == "production" or n == "prod"
+}
+
+private fn newest_version(applied: List[Applied]) -> Int {
+  var newest = 0
+  for a in applied {
+    if a.version > newest {
+      newest = a.version
+    }
+  }
+  newest
+}
+
+private fn last_batch(applied: List[Applied]) -> Int {
+  var last = 0
+  for a in applied {
+    if a.batch > last {
+      last = a.batch
+    }
+  }
+  last
+}
+
+private fn find_applied(applied: List[Applied], version: Int) -> Applied? {
+  for a in applied {
+    if a.version == version {
+      return a
+    }
+  }
+  none
+}
+
+private fn has_applied(applied: List[Applied], version: Int) -> Bool {
+  match find_applied(applied, version) {
+    some(_) -> true
+    none -> false
+  }
+}
+
+private fn has_migration(migrations: List[Migration], version: Int) -> Bool {
+  for m in migrations {
+    if m.version == version {
+      return true
+    }
+  }
+  false
+}
+
+// The applied list with one more, kept in version order.
+private fn with_applied(applied: List[Applied], one: Applied) -> List[Applied] {
+  var out: List[Applied] = []
+  var placed = false
+
+  for a in applied {
+    if not placed and a.version > one.version {
+      out.push(one)
+      placed = true
+    }
+    out.push(a)
+  }
+
+  if not placed {
+    out.push(one)
+  }
+  out
+}
+
+private fn without_applied(applied: List[Applied], version: Int) -> List[Applied] {
+  var out: List[Applied] = []
+  for a in applied {
+    if a.version != version {
+      out.push(a)
+    }
+  }
+  out
+}
+
+// Newest batch first, and newest version first inside a batch: the order
+// Laravel rolls back in.
+private fn newest_first(applied: List[Applied]) -> List[Applied] {
+  var out: List[Applied] = []
+
+  for a in applied {
+    var i = 0
+    while i < out.len() and (out[i].batch > a.batch or out[i].batch == a.batch and out[i].version > a.version) {
+      i += 1
+    }
+
+    var next: List[Applied] = []
+    for j in 0..i {
+      next.push(out[j])
+    }
+    next.push(a)
+    for j in i..out.len() {
+      next.push(out[j])
+    }
+    out = next
+  }
+
+  out
+}
+
+private fn sort_statuses(list: List[Status]) -> List[Status] {
+  var out: List[Status] = []
+
+  for s in list {
+    var i = out.len()
+    while i > 0 and out[i - 1].version > s.version {
+      i -= 1
+    }
+
+    var next: List[Status] = []
+    for j in 0..i {
+      next.push(out[j])
+    }
+    next.push(s)
+    for j in i..out.len() {
+      next.push(out[j])
+    }
+    out = next
+  }
+
+  out
+}
+
+// ================================================================ files
+
+/*
+  Creates an empty migration in `dir` (and the folder, if needed), named by
+  the time now in UTC, as goose and Laravel do: 20261220143000_<name>.sql.
+  Gives its path. The name is cleaned up: "Add population" becomes
+  add_population.
+*/
+fn create(dir: String, name: String) -> String! {
+  make_file(dir, time.now().format("YYYYMMDDHHmmss"), name)
+}
+
+// The same, numbered one after the newest numbered migration: 0001, 0002...
+fn create_sequential(dir: String, name: String) -> String! {
+  let numbers = numbering(dir)
+  make_file(dir, padded(numbers[0] + 1, numbers[1]), name)
+}
+
+/*
+  Renumbers the migrations named by a time (from `create`) to follow the
+  numbered ones, in order: goose's `fix`. The usual way to use both: make
+  them with `create` while working, and run `fix` before merging, so the
+  versions that reach production are 0001, 0002... in the order they were
+  merged. Never renumber a migration that was already applied somewhere.
+  Gives each renaming, as "old -> new".
+*/
+fn fix(dir: String) -> List[String]! {
+  let numbers = numbering(dir)
+  var next = numbers[0]
+  var out: List[String] = []
+
+  for m in files(dir) {
+    if is_timestamp(m.version) {
+      next += 1
+      let file = "{padded(next, numbers[1])}_{m.name}.sql"
+      fs.write("{dir}/{file}", fs.read(m.path))
+      fs.remove(m.path)
+      out.push("{m.label}.sql -> {file}")
+    }
+  }
+
+  out
+}
+
+private fn make_file(dir: String, version: String, name: String) -> String! {
+  let clean = clean_name(name)
+  if clean == "" {
+    return Invalid("migrate: a migration's name has letters or digits, like add_population, not \"{name}\"", {"name": name})
+  }
+
+  fs.make_dir(dir)
+
+  for file in fs.list(dir) {
+    if file.starts_with("{version}_") {
+      return Conflict("migrate: \"{dir}/{file}\" already has version {version}: wait a second, or use create_sequential", {"file": file})
+    }
+  }
+
+  let path = "{dir}/{version}_{clean}.sql"
+  fs.write(path, TEMPLATE)
+  path
+}
+
+let TEMPLATE = "-- migrate: up\n\n\n-- migrate: down\n\n"
+
+// The newest numbered version in a folder (not one named by a time), and
+// how many digits its numbers have (at least 4): [version, width].
+private fn numbering(dir: String) -> List[Int]! {
+  var newest = 0
+  var width = 4
+
+  if fs.is_dir(dir) {
+    for file in fs.list(dir) {
+      let stem = before(file, ".")
+      let version = version_of(stem)
+      if file.ends_with(".sql") and version > 0 and not is_timestamp(version) {
+        if version > newest {
+          newest = version
+        }
+        let digits = before(stem, "_").len()
+        if digits > width {
+          width = digits
+        }
+      }
+    }
+  }
+
+  [newest, width]
+}
+
+// A version made from a date and time (YYYYMMDDHHmmss), not a number.
+private fn is_timestamp(version: Int) -> Bool {
+  version >= 19000101000000
+}
+
+private fn padded(n: Int, width: Int) -> String {
+  var s = "{n}"
+  while s.len() < width {
+    s = "0" + s
+  }
+  s
+}
+
+// Lowercase letters and digits, words joined by _.
+private fn clean_name(name: String) -> String {
+  var words: List[String] = []
+  var word: List[Int] = []
+  let lower = name.lower()
+
+  for i in 0..lower.len() {
+    let b = lower.byte(i)
+    if b >= 97 and b <= 122 or is_digit(b) {
+      word.push(b)
+    } else if word.len() > 0 {
+      words.push(String.from_bytes(word) ?? "")
+      word = []
+    }
+  }
+  if word.len() > 0 {
+    words.push(String.from_bytes(word) ?? "")
+  }
+
+  words.join("_")
+}
+
+// ================================================================ the command
+
+let USAGE = """
+  usage: migrate <command> [options]
+
+  commands:
+    up, migrate          apply every pending migration
+    up-by-one            apply the next pending migration
+    up-to <version>      apply pending migrations up to that version
+    down                 roll back the newest migration
+    down-to <version>    roll back every migration newer than that version
+    redo                 roll back the newest migration and apply it again
+    rollback             roll back the last batch (--step N: the last N migrations)
+    reset                roll back every migration
+    refresh              roll back every migration, then apply them all (--step N)
+    fresh                drop every table, then apply every migration
+    status               list the migrations and where each stands
+    version              print the newest applied version
+    install              create the migrations table
+    lint                 check the pending migrations for changes that lock busy tables
+    validate             read every migration file, and say what's wrong
+    create <name>        make a new migration named by the time (--sequential: by number)
+    fix                  renumber the migrations named by a time to follow the numbered ones
+    help                 show this
+
+  options:
+    --pretend              print the SQL instead of running it
+    --force                allow commands that undo migrations in production
+    --allow-out-of-order   apply migrations older than the newest applied one
+    --allow-changed        go on when an applied migration's file was edited
+    --strict               refuse migrations the check warns about
+    --quiet                print nothing but failures
+    --table <name>         the migrations table (binx_migrations)
+    --lock-wait <ms>       how long to wait for another server's migrations
+    --lock-timeout <ms>    how long a schema change may wait for a table's lock
+  """
+
+let COMMANDS: List[String] = ["up", "migrate", "up-by-one", "up-to", "down", "down-to", "redo", "rollback", "reset", "refresh", "fresh", "status", "version", "install", "lint", "validate", "create", "fix"]
+
+/*
+  A whole migration command line, for a project's own `migrate.bx`:
+
+    fn main() -> ! {
+      let db = migrate.connect(env.get("DATABASE_URL") ?? "")
+      migrate.cli(db, "migrations", os.args())
+    }
+
+  then `binx run migrate.bx up`, `binx run migrate.bx status`, or build it
+  once and ship it with the program.
+*/
+fn cli(db: Db, dir: String, args: List[String]) -> ! {
+  var words: List[String] = []
+  var flags: List[String] = []
+  var table = "binx_migrations"
+  var step = 0
+  var lock_wait = -1
+  var lock_timeout = 0
+
+  // `--name=value` reads as `--name value`.
+  var parts: List[String] = []
+  for arg in args {
+    if arg.starts_with("--") and arg.contains("=") {
+      parts.push(before(arg, "="))
+      parts.push(after(arg, "="))
+    } else {
+      parts.push(arg)
+    }
+  }
+
+  var i = 0
+  while i < parts.len() {
+    let arg = parts[i]
+    if has_text(["--table", "--step", "--lock-wait", "--lock-timeout"], arg) {
+      if i + 1 >= parts.len() {
+        return Invalid("migrate: {arg} needs a value\n{USAGE}")
+      }
+      let value = parts[i + 1]
+      if arg == "--table" {
+        table = value
+      } else {
+        let n = number(arg, value)
+        if arg == "--step" {
+          step = n
+        } else if arg == "--lock-wait" {
+          lock_wait = n
+        } else {
+          lock_timeout = n
+        }
+      }
+      i += 2
+      continue
+    }
+
+    if arg.starts_with("--") or arg == "-s" or arg == "-h" {
+      flags.push(arg)
+    } else {
+      words.push(arg)
+    }
+    i += 1
+  }
+
+  for f in flags {
+    if not has_text(["--pretend", "--force", "--allow-out-of-order", "--allow-changed", "--strict", "--quiet", "--sequential", "-s", "--help", "-h"], f) {
+      return Invalid("migrate: unknown option {f}\n{USAGE}")
+    }
+  }
+
+  let command = if words.len() > 0 { words[0] } else { "help" }
+
+  if command == "help" or has_text(flags, "--help") or has_text(flags, "-h") {
+    print(USAGE)
+    return
+  }
+
+  if not has_text(COMMANDS, command) {
+    return Invalid("migrate: unknown command \"{command}\"\n{USAGE}")
+  }
+
+  // The commands that only read and write files.
+  if command == "create" {
+    if words.len() < 2 {
+      return Invalid("migrate: create needs a name: migrate create add_population")
+    }
+    let path = if has_text(flags, "--sequential") or has_text(flags, "-s") { create_sequential(dir, words[1]) } else { create(dir, words[1]) }
+    print("migrate: created {path}")
+    return
+  }
+
+  if command == "fix" {
+    let renamed = fix(dir)
+    if renamed.len() == 0 {
+      print("migrate: nothing to renumber")
+    }
+    for r in renamed {
+      print("migrate: renamed {r}")
+    }
+    return
+  }
+
+  let migrations = files(dir)
+
+  if command == "validate" {
+    print("migrate: {migrations.len()} migration(s) in {dir}, all readable")
+    return
+  }
+
+  var m = new(db, migrations)?.with_table(table).with_lock_timeout(lock_timeout)
+  if lock_wait >= 0 {
+    m = m.with_lock_wait(lock_wait)
+  }
+  if has_text(flags, "--pretend") {
+    m = m.pretend()
+  }
+  if has_text(flags, "--force") {
+    m = m.force()
+  }
+  if has_text(flags, "--allow-out-of-order") {
+    m = m.allow_out_of_order()
+  }
+  if has_text(flags, "--allow-changed") {
+    m = m.allow_changed()
+  }
+  if has_text(flags, "--strict") {
+    m = m.strict()
+  }
+  if has_text(flags, "--quiet") {
+    m = m.quiet()
+  }
+
+  let quiet = has_text(flags, "--quiet")
+  var done: List[Done] = []
+
+  match command {
+    "up" -> done = m.up()
+    "migrate" -> done = m.up()
+    "up-by-one" -> done = m.up_by_one()
+    "up-to" -> done = m.up_to(version_arg(words))
+    "down" -> done = m.down()
+    "down-to" -> done = m.down_to(version_arg(words))
+    "redo" -> done = m.redo()
+    "reset" -> done = m.reset()
+    "rollback" -> done = if step > 0 { m.rollback_steps(step) } else { m.rollback() }
+    "refresh" -> done = if step > 0 { m.refresh_steps(step) } else { m.refresh() }
+    "fresh" -> done = m.fresh()
+    "install" -> {
+      m.install()
+      if not quiet {
+        print("migrate: the table {table} is ready")
+      }
+    }
+    "status" -> print(status_table(m.status()))
+    "version" -> print("{m.version()}")
+    _ -> {
+      // lint: the only command left (unknown ones were refused above).
+      let warnings = m.check()
+      for w in warnings {
+        print("migrate: warning: {w.text()}")
+      }
+      if warnings.len() == 0 {
+        print("migrate: the check found nothing in the pending migrations")
+      }
+    }
+  }
+
+  if done.len() == 0 and not quiet and has_text(["up", "migrate", "up-by-one", "up-to", "down", "down-to", "redo", "reset", "rollback", "refresh", "fresh"], command) {
+    print("migrate: nothing to do")
+  }
+}
+
+// The version an up-to or down-to names.
+private fn version_arg(words: List[String]) -> Int! {
+  if words.len() < 2 {
+    return Invalid("migrate: {words[0]} needs a version: migrate {words[0]} 3")
+  }
+  number(words[0], words[1])
+}
+
+private fn number(what: String, text: String) -> Int! {
+  match text.to_int() {
+    some(n) -> {
+      if n < 0 {
+        return Invalid("migrate: {what} takes a number of 0 or more, not {text}")
+      }
+      n
+    }
+    none -> Invalid("migrate: {what} takes a number, not \"{text}\"")
+  }
+}
+
+// `status` as a table.
+fn status_table(statuses: List[Status]) -> String {
+  var lines = ["applied at            batch  state         migration"]
+
+  for s in statuses {
+    let at = s.applied_at ?: "-"
+    let batch = if s.batch > 0 { "{s.batch}" } else { "-" }
+    lines.push("{pad(at, 22)}{pad(batch, 7)}{pad(s.state, 14)}{s.label}")
+  }
+
+  if statuses.len() == 0 {
+    lines.push("(no migrations)")
+  }
+  lines.join("\n")
+}
+
+// ================================================================ helpers
+
+private fn pad(s: String, width: Int) -> String {
+  var out = s
+  while out.len() < width {
+    out += " "
+  }
+  out
+}
+
+// Everything after the first `sep` ("" when there's none).
+private fn after(s: String, sep: String) -> String {
+  let at = (s.find(sep) ?? s.len()) + sep.len()
+  s.slice(if at > s.len() { s.len() } else { at }, s.len())
+}
+
+// Everything before the first `sep` (all of it when there's none).
+private fn before(s: String, sep: String) -> String {
+  s.slice(0, s.find(sep) ?? s.len())
+}
+
+// Words separated by single spaces, whatever the white space was.
+private fn squeeze(s: String) -> String {
+  var words: List[String] = []
+
+  for w in s.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") {
+    if w != "" {
+      words.push(w)
+    }
+  }
+
+  words.join(" ")
+}
+
+private fn trim_end(s: String) -> String {
+  var end = s.len()
+  while end > 0 and (s.byte(end - 1) == 32 or s.byte(end - 1) == 9) {
+    end -= 1
+  }
+  s.slice(0, end)
+}
+
+// At most `max` bytes, never cutting a character in two.
+private fn cut(s: String, max: Int) -> String {
+  if s.len() <= max {
+    return s
+  }
+
+  var end = max
+  while end > 0 and s.byte(end) >= 128 and s.byte(end) < 192 {
+    end -= 1
+  }
+  s.slice(0, end) + "..."
+}
+
+private fn without_final_semicolon(s: String) -> String {
+  if s.ends_with(";") {
+    return s.slice(0, s.len() - 1).trim()
+  }
+  s
+}
+
+private fn joined(a: List[String], b: List[String]) -> List[String] {
+  var out = a
+  for x in b {
+    out.push(x)
+  }
+  out
+}
+
+private fn has_text(list: List[String], s: String) -> Bool {
+  for x in list {
+    if x == s {
+      return true
+    }
+  }
+  false
+}
+
+private fn starts_with_any(s: String, starts: List[String]) -> Bool {
+  for x in starts {
+    if s.starts_with(x) {
+      return true
+    }
+  }
+  false
+}
+
+private fn contains_any(s: String, parts: List[String]) -> Bool {
+  for x in parts {
+    if s.contains(x) {
+      return true
+    }
+  }
+  false
+}
+
+private fn all_digits(s: String) -> Bool {
+  for i in 0..s.len() {
+    if not is_digit(s.byte(i)) {
+      return false
+    }
+  }
+  s.len() > 0
+}
+
+private fn is_digit(b: Int) -> Bool {
+  b >= 48 and b <= 57
+}
+
+// A byte that can be part of a name: a letter, a digit, _, or part of a
+// character beyond ASCII.
+private fn word_byte(b: Int) -> Bool {
+  b >= 97 and b <= 122 or b >= 65 and b <= 90 or is_digit(b) or b == 95 or b >= 128
+}
+
+private fn is_comment_or_blank(line: String) -> Bool {
+  tokens(line).len() == 0
+}
+
+private fn valid_name(name: String) -> Bool {
+  if name == "" or name.len() > 63 or is_digit(name.byte(0)) {
+    return false
+  }
+  for i in 0..name.len() {
+    let b = name.byte(i)
+    if not (b >= 97 and b <= 122 or b >= 65 and b <= 90 or is_digit(b) or b == 95) {
+      return false
+    }
+  }
+  true
+}
