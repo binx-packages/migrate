@@ -909,7 +909,7 @@ fn cell(c: String?) -> String {
 fn test_rows_give_every_column_in_order() -> ! {
   for db in dbs("t_rows") {
     // Two columns of the same name: each keeps its own value.
-    let row = db.rows("select 1 as n, null as n, 'Laval' as n", [])? [0]
+    let row = db.rows("select 1 as n, null as n, 'Laval' as n", [])?[0]
     assert_eq("{cell(row[0])} {cell(row[1])} {cell(row[2])}", "1 NULL Laval")
     db.close()
   }

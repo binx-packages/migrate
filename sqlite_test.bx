@@ -108,7 +108,7 @@ fn test_up_down_and_status() -> ! {
 fn test_a_failure_undoes_its_migration_only() -> ! {
   let db = open("undo")?
   let m = migrate.new(db, [
-    cities()? [0],
+    cities()?[0],
     migrate.inline(2, "broken", """
       -- migrate: up
       create table streets (name text);
@@ -292,7 +292,7 @@ fn test_environment_variables_in_sql() -> ! {
   env.set("BINX_MIGRATE_EMPTY", "")?
   let db = open("envsub")?
   let m = migrate.new(db, [
-    cities()? [0],
+    cities()?[0],
     migrate.inline(2, "envsub", """
       -- migrate: up
       insert into cities (name) values ('$\{BINX_MIGRATE_CITY}');
@@ -580,7 +580,7 @@ fn shown(cell: String?) -> String {
 
 fn test_cells_of_every_kind() -> ! {
   let db = open("cells")?
-  let row = db.rows("select null, 1.5, x'ff00', x'4142', 7, 'Lévis'", [])? [0]
+  let row = db.rows("select null, 1.5, x'ff00', x'4142', 7, 'Lévis'", [])?[0]
   var seen: List[String] = []
   for cell in row {
     seen.push(shown(cell))
