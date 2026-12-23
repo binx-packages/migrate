@@ -2,5 +2,18 @@
   "name": "migrate_examples",
   "dependencies": {
     "migrate": ".."
+  },
+  "permissions": {
+    "migrate": [
+      "files",
+      "environment"
+    ],
+    "mysql": [
+      "network",
+      "files"
+    ],
+    "postgres": [
+      "network"
+    ]
   }
 }
