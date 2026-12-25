@@ -13,6 +13,7 @@ let MY = "mysql://root:secret@127.0.0.1:57406/shop?ssl_mode=disable&allow_public
 // ------------------------------------------------------------ helpers
 
 // The addresses of an empty place of its own on each server.
+@sql(name)
 fn places(name: String) -> List[String]! {
   let pg = postgres.connect(PG)
   pg.run("drop schema if exists {name} cascade; create schema {name}")
@@ -29,6 +30,7 @@ fn places(name: String) -> List[String]! {
   ]
 }
 
+@sql(name)
 fn dbs(name: String) -> List[migrate.Db]! {
   var out: List[migrate.Db] = []
   for url in places(name) {
@@ -47,6 +49,7 @@ fn either(db: migrate.Db, pg: String, my: String) -> String {
   }
 }
 
+@sql(sql)
 fn number(db: migrate.Db, sql: String) -> Int! {
   db.value(sql, []).to_int() ?? -1
 }

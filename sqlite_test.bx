@@ -23,6 +23,7 @@ fn open(name: String) -> migrate.Db! {
   migrate.connect("sqlite:{fresh_file(name)}")
 }
 
+@sql(sql)
 fn number(db: migrate.Db, sql: String) -> Int! {
   db.value(sql, []).to_int() ?? -1
 }

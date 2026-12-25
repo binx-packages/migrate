@@ -82,6 +82,7 @@ enum Dialect {
   }
 
   // A table name, quoted so it can never end early.
+  @trusted(sql)
   fn quote(self, name: String) -> String {
     match self {
       PostgreSQL -> postgres.identifier(name)
@@ -323,6 +324,7 @@ enum Db {
   }
 
   // Runs SQL without values: one statement, or several separated by `;`.
+  @sql(sql)
   fn run(self, sql: String) -> Int! {
     match self {
       Postgres(c) -> c.run(sql)
@@ -333,6 +335,7 @@ enum Db {
 
   // Runs one statement with its values ($1, $2... on PostgreSQL, ? on
   // MySQL and SQLite), and gives how many rows it changed.
+  @sql(sql)
   fn exec(self, sql: String, values: List[String?]) -> Int! {
     match self {
       Postgres(c) -> c.exec(sql, values)
@@ -343,6 +346,7 @@ enum Db {
 
   // The rows of one statement, each a list of its columns as text (none for
   // NULL), in the order the statement names them.
+  @sql(sql)
   fn rows(self, sql: String, values: List[String?]) -> List[List[String?]]! {
     var out: List[List[String?]] = []
 
@@ -393,6 +397,7 @@ enum Db {
   }
 
   // The first column of the first row, as text ("" for NULL or no row).
+  @sql(sql)
   fn value(self, sql: String, values: List[String?]) -> String! {
     let rows = self.rows(sql, values)
 
@@ -940,6 +945,14 @@ private fn checksum_of(text: String) -> String {
   }
 
   crypto.sha256(lines.join("\n").trim().to_bytes()).hex()
+}
+
+// The SQL this package is here to run: the project's own migrations, the
+// schema they made, and the names in the database's catalog, quoted by the
+// database. Nothing from a visitor gets here.
+@trusted(sql)
+private fn ours(sql: String) -> String {
+  sql
 }
 
 /*
@@ -1883,7 +1896,7 @@ type Migrator {
     let d = db.dialect()
 
     for i in 0..statements.len() {
-      db.run(statements[i]) catch e {
+      db.run(ours(statements[i])) catch e {
         var out = e
         out.message = "migrate: {self.schema} failed at statement {i + 1} of {statements.len()}: {e.message}"
         out.fields["schema"] = self.schema
@@ -2246,7 +2259,7 @@ type Migrator {
     match m.body {
       Sql(_, _) -> {
         for i in 0..statements.len() {
-          db.run(statements[i]) catch e {
+          db.run(ours(statements[i])) catch e {
             return failed_at(e, m, direction, i + 1, statements, db.dialect())
           }
         }
@@ -2291,7 +2304,7 @@ type Migrator {
       }
     } else {
       for s in statements {
-        db.run(s)
+        db.run(ours(s))
       }
       if not self.silent {
         print("migrate: dropped everything ({statements.len()} statements)")
@@ -2319,6 +2332,7 @@ type Migrator {
     self.rows_of(db, db.dialect().applied(self.table))
   }
 
+  @sql(sql)
   private fn rows_of(self, db: Db, sql: String) -> List[Applied]! {
     var out: List[Applied] = []
 
@@ -2949,7 +2963,7 @@ private fn my_schema(db: Db, table: String) -> List[String]! {
   }
 
   for row in db.rows("select routine_name, routine_type from information_schema.routines where routine_schema = database() order by routine_type, routine_name", [])? {
-    out.push(without_definer(show_create(db, "show create {(row[1] ?? "").lower()} {mysql.identifier(row[0] ?? "")}", 2)?))
+    out.push(without_definer(show_create(db, "show create {ours((row[1] ?? "").lower())} {mysql.identifier(row[0] ?? "")}", 2)?))
   }
 
   var texts: Map[String, String] = {}
@@ -2973,6 +2987,7 @@ private fn my_schema(db: Db, table: String) -> List[String]! {
 }
 
 // Column `at` of the one row a SHOW CREATE gives.
+@sql(sql)
 private fn show_create(db: Db, sql: String, at: Int) -> String! {
   let rows = db.rows(sql, [])?
   rows[0][at] ?? ""

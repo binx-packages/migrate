@@ -9,6 +9,7 @@ import postgres
 let PG = "postgres://postgres:secret@127.0.0.1:57432/shop?sslmode=disable"
 let MY = "mysql://root:secret@127.0.0.1:57406/shop?ssl_mode=disable&allow_public_key_retrieval=yes"
 
+@sql(name)
 fn places(name: String) -> List[String]! {
   let pg = postgres.connect(PG)
   pg.run("drop schema if exists {name} cascade; create schema {name}")
