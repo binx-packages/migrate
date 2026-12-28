@@ -62,7 +62,7 @@ fn fill(path: String, up: String, down: String) -> ! {
 fn test_making_and_reading_files() -> ! {
   for url in places("t_cli_files") {
     let db = migrate.connect(url)
-    let dir = ".tmp-cli-files-{db.dialect().name()}"
+    let dir = ".tmp-cli-files-{db.dialect()}"
     if fs.exists(dir) {
       fs.remove_all(dir)
     }
@@ -94,7 +94,7 @@ fn test_making_and_reading_files() -> ! {
 fn test_every_command() -> ! {
   for url in places("t_cli") {
     let db = migrate.connect(url)
-    let dir = ".tmp-cli-{db.dialect().name()}"
+    let dir = ".tmp-cli-{db.dialect()}"
     if fs.exists(dir) {
       fs.remove_all(dir)
     }

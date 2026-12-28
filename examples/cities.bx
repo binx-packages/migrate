@@ -19,7 +19,7 @@ fn main() {
 
 fn tour(url: String) -> ! {
   let db = migrate.connect(url)
-  print("{db.dialect().name()}")
+  print("{db.dialect()}")
 
   // ------------------------------------------------ the migrations
 

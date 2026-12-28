@@ -91,7 +91,7 @@ A pool works too: for a run, one of its connections is borrowed, since the lock 
 | `db.exec(sql, values) -> Int!` | Runs one statement with values (`$1` on PostgreSQL, `?` on MySQL and SQLite: `db.dialect().param(1)` writes the right one). How many rows it changed. |
 | `db.rows(sql, values) -> List[List[String?]]!` | The rows, each a list of its columns as text, `none` for NULL. |
 | `db.value(sql, values) -> String!` | The first column of the first row ("" for none or NULL). |
-| `db.dialect()` | `migrate.PostgreSQL`, `migrate.MySQL` or `migrate.SQLite`. |
+| `db.dialect()` | `migrate.PostgreSQL`, `migrate.MySQL` or `migrate.SQLite` (`.text()` gives its name). |
 | `db.close()` | Closes it. |
 
 ## Migration files
@@ -251,7 +251,7 @@ A **batch** is what one command applied: `up` applies three, they're batch 1; th
 
 `fresh` drops every table, view, materialized view, sequence, type, domain, function and procedure of the current schema (PostgreSQL, the first of `search_path`) or of the database (MySQL, with foreign keys off while it drops). What belongs to an extension, like PostGIS's tables, stays. It's for development and tests: it deletes all the data. `pretend()` shows the `drop` statements first.
 
-A `Done` has `version`, `name`, `label`, `direction` (`"up"`, `"down"`, or `"drop"` for what `fresh` empties), `ms` and `statements`.
+A `Done` has `version`, `name`, `label`, `direction` (`migrate.Up`, `migrate.Down`, or `migrate.Drop` for what `fresh` empties), `ms` and `statements`.
 
 ## Settings
 
@@ -285,7 +285,7 @@ let m = migrate.new(db, migrate.files("migrations"))?
 | Field | |
 |---|---|
 | `version`, `name`, `label` | |
-| `state` | `"applied"`, `"pending"`, `"out of order"` (pending, and older than the newest applied), `"changed"` (applied, and its file was edited since) or `"gone"` (applied, and its file is no longer there) |
+| `state` | `migrate.Applied`, `migrate.Pending`, `migrate.OutOfOrder` (pending, and older than the newest applied), `migrate.Changed` (applied, and its file was edited since), `migrate.Gone` (applied, and its file is no longer there) or `migrate.Squashed` (applied, and its file was pruned: [the schema dump](#the-schema-dump-squashing) holds it). Its text (`s.state.text()`) is what the table below shows |
 | `batch` | Its batch; 0 when it isn't applied |
 | `applied_at` | When, in UTC: `"2026-12-20T14:30:00Z"`; "" when it isn't applied |
 
@@ -363,7 +363,7 @@ MySQL 8 and MariaDB build indexes without blocking writes by default, so the ind
 | `migrate.lint(migrations, dialect) -> List[migrate.Warning]` | The check on any migrations, without a database: `migrate.lint(migrate.files("migrations")?, migrate.PostgreSQL)`. |
 | `m.check() -> List[migrate.Warning]!` | The check on the migrations not applied yet. |
 
-A `Warning` has `version`, `label`, `rule`, `message`, `statement`, and `text()`, the two lines above.
+A `Warning` has `version`, `label`, `rule` (`migrate.DropColumn`, `migrate.Rename`...: the names above, as an enum), `message`, `statement`, and `text()`, the two lines above.
 
 ### A limit on waiting for a table
 

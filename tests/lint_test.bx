@@ -11,7 +11,7 @@ fn rules(dialect: migrate.Dialect, up: String) -> String {
 
   var found: List[String] = []
   for w in migrate.lint([m], dialect) {
-    found.push(w.rule)
+    found.push(w.rule.text())
   }
   found.join(",")
 }
@@ -180,6 +180,6 @@ fn test_what_a_warning_says() -> ! {
 }
 
 fn test_dialect_names() {
-  assert_eq(migrate.PostgreSQL.name(), "PostgreSQL")
-  assert_eq(migrate.MySQL.name(), "MySQL")
+  assert_eq(migrate.PostgreSQL.text(), "PostgreSQL")
+  assert_eq(migrate.MySQL.text(), "MySQL")
 }

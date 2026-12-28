@@ -84,7 +84,7 @@ fn cities() -> List[migrate.Migration]! {
 
 fn test_up_down_and_status() -> ! {
   let db = open("up_down")?
-  assert_eq(db.dialect().name(), "SQLite")
+  assert_eq(db.dialect(), migrate.SQLite)
   let m = migrate.new(db, cities()?)?.quiet()
 
   assert_eq(m.up()?.len(), 3)
@@ -284,7 +284,7 @@ fn test_the_check_on_sqlite() -> ! {
   ]
   var rules: List[String] = []
   for w in migrate.lint(ms, migrate.SQLite) {
-    rules.push(w.rule)
+    rules.push(w.rule.text())
   }
   // SQLite has one writer at a time: only the rules about deploys apply.
   assert_eq(rules.join(","), "not-null-without-default")

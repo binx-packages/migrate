@@ -106,12 +106,11 @@ fn test_windows_line_endings() -> ! {
 }
 
 fn test_allowed_rules() -> ! {
-  let m = migrate.inline(6, "x", "-- migrate: allow rename, drop-column\n-- migrate: up\nselect 1;\n-- migrate: allow all")
+  let two = migrate.inline(6, "x", "-- migrate: allow rename, drop-column\n-- migrate: up\nselect 1;")
+  assert_eq(two.allowed, [migrate.Rename, migrate.DropColumn])
 
-  assert_eq(m.allowed.len(), 3)
-  assert_eq(m.allowed[0], "rename")
-  assert_eq(m.allowed[1], "drop-column")
-  assert_eq(m.allowed[2], "all")
+  let every = migrate.inline(6, "x", "-- migrate: allow rename\n-- migrate: up\nselect 1;\n-- migrate: allow all")
+  assert_eq(every.allowed, migrate.Rule.all())
 }
 
 fn test_an_unknown_rule_is_refused() {

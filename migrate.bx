@@ -60,17 +60,9 @@ import time
 // The kind of database, for what differs between them: placeholders,
 // quoting, locks, and the SQL of the migrations table.
 enum Dialect {
-  PostgreSQL
-  MySQL
-  SQLite
-
-  fn name(self) -> String {
-    match self {
-      PostgreSQL -> "PostgreSQL"
-      MySQL -> "MySQL"
-      SQLite -> "SQLite"
-    }
-  }
+  PostgreSQL = "PostgreSQL"
+  MySQL = "MySQL"
+  SQLite = "SQLite"
 
   // The placeholder for the n-th value of a statement (from 1).
   fn param(self, n: Int) -> String {
@@ -513,7 +505,7 @@ type Migration {
   checksum: String
 
   // The check's rules this migration allows (`-- migrate: allow ...`).
-  allowed: List[String]
+  allowed: List[Rule]
 
   // Its up statements ([] for one written in BinX), as written: ${NAME}
   // under `envsub on` is expanded only when it runs.
@@ -681,7 +673,7 @@ private fn read_text(version: Int, name: String, text: String, path: String) -> 
   var seen_up = false
   var seen_down = false
   var transaction = true
-  var allowed: List[String] = []
+  var allowed: List[Rule] = []
   var envsub = false
 
   // Plain lines gather in `pending` until a directive closes them; a
@@ -724,10 +716,14 @@ private fn read_text(version: Int, name: String, text: String, path: String) -> 
     if directive.starts_with("allow ") {
       for rule in directive.slice(6, directive.len()).split(",") {
         let r = rule.trim()
-        if r != "all" and not has_text(RULES, r) {
-          return Invalid("migrate: {place} line {n + 1}: no rule \"{r}\" to allow (all, {RULES.join(", ")})", {"line": "{n + 1}"})
+        if r == "all" {
+          allowed = Rule.all()
+          continue
         }
-        allowed.push(r)
+        let known = Rule.from(r) catch {
+          return Invalid("migrate: {place} line {n + 1}: no rule \"{r}\" to allow (all, {rule_names()})", {"line": "{n + 1}"})
+        }
+        allowed.push(known)
       }
       continue
     }
@@ -1206,13 +1202,51 @@ private fn tokens(sql: String) -> List[String] {
   A table created in the same migration is never warned about: nobody else
   is using it yet.
 */
-let RULES: List[String] = ["index-not-concurrent", "drop-index-not-concurrent", "concurrently-in-transaction", "not-null-without-default", "volatile-default", "unique-constraint", "foreign-key-validation", "check-validation", "column-type-change", "set-not-null", "drop-column", "rename", "refresh-not-concurrent", "table-rewrite"]
+// What the check looks for. Its text is what a migration writes to allow it:
+// `-- migrate: allow drop-column`.
+enum Rule {
+  // CREATE INDEX without CONCURRENTLY.
+  IndexNotConcurrent = "index-not-concurrent"
+  // DROP INDEX without CONCURRENTLY.
+  DropIndexNotConcurrent = "drop-index-not-concurrent"
+  // CONCURRENTLY in a migration with a transaction.
+  ConcurrentlyInTransaction = "concurrently-in-transaction"
+  // A NOT NULL column added without a DEFAULT.
+  NotNullWithoutDefault = "not-null-without-default"
+  // A default that changes on every row.
+  VolatileDefault = "volatile-default"
+  // UNIQUE or PRIMARY KEY added to a table.
+  UniqueConstraint = "unique-constraint"
+  // A foreign key added without NOT VALID.
+  ForeignKeyValidation = "foreign-key-validation"
+  // A CHECK added without NOT VALID.
+  CheckValidation = "check-validation"
+  // A column's type changed.
+  ColumnTypeChange = "column-type-change"
+  // SET NOT NULL on a column that exists.
+  SetNotNull = "set-not-null"
+  DropColumn = "drop-column"
+  // A table or a column renamed.
+  Rename = "rename"
+  // REFRESH MATERIALIZED VIEW without CONCURRENTLY.
+  RefreshNotConcurrent = "refresh-not-concurrent"
+  // VACUUM FULL, CLUSTER or OPTIMIZE TABLE.
+  TableRewrite = "table-rewrite"
+}
+
+private fn rule_names() -> String {
+  var names: List[String] = []
+  for r in Rule.all() {
+    names.push(r.text())
+  }
+  names.join(", ")
+}
 
 // One thing the check found in a migration.
 type Warning {
   version: Int
   label: String
-  rule: String
+  rule: Rule
   message: String
   statement: String
 
@@ -1224,7 +1258,7 @@ type Warning {
 }
 
 type Finding {
-  rule: String
+  rule: Rule
   message: String
 }
 
@@ -1244,10 +1278,6 @@ fn lint(migrations: List[Migration], dialect: Dialect) -> List[Warning] {
 private fn lint_one(m: Migration, dialect: Dialect) -> List[Warning] {
   var out: List[Warning] = []
 
-  if has_text(m.allowed, "all") {
-    return out
-  }
-
   let statements = m.up_statements()
 
   // Tables this migration creates: changing them locks nobody.
@@ -1261,7 +1291,7 @@ private fn lint_one(m: Migration, dialect: Dialect) -> List[Warning] {
 
   for s in statements {
     for f in findings(dialect, s, created, m.transaction) {
-      if not has_text(m.allowed, f.rule) {
+      if not m.allowed.contains(f.rule) {
         out.push(Warning(m.version, m.label, f.rule, f.message, s))
       }
     }
@@ -1279,30 +1309,30 @@ private fn findings(dialect: Dialect, statement: String, created: List[String], 
   var out: List[Finding] = []
 
   if pg and transaction and concurrently {
-    out.push(Finding("concurrently-in-transaction", "PostgreSQL refuses CONCURRENTLY inside a transaction: add `-- migrate: no transaction` to this migration"))
+    out.push(Finding(ConcurrentlyInTransaction, "PostgreSQL refuses CONCURRENTLY inside a transaction: add `-- migrate: no transaction` to this migration"))
   }
 
   if s.starts_with(" create index ") or s.starts_with(" create unique index ") {
     if pg and not concurrently and not has_text(created, index_table(words)) {
-      out.push(Finding("index-not-concurrent", "CREATE INDEX blocks every write to the table until the index is built: use CREATE INDEX CONCURRENTLY, in a migration with `-- migrate: no transaction`"))
+      out.push(Finding(IndexNotConcurrent, "CREATE INDEX blocks every write to the table until the index is built: use CREATE INDEX CONCURRENTLY, in a migration with `-- migrate: no transaction`"))
     }
     return out
   }
 
   if pg and s.starts_with(" drop index ") and not concurrently {
-    out.push(Finding("drop-index-not-concurrent", "DROP INDEX blocks every read and write of the table while it waits for its lock: use DROP INDEX CONCURRENTLY, in a migration with `-- migrate: no transaction`"))
+    out.push(Finding(DropIndexNotConcurrent, "DROP INDEX blocks every read and write of the table while it waits for its lock: use DROP INDEX CONCURRENTLY, in a migration with `-- migrate: no transaction`"))
   }
 
   if pg and s.starts_with(" refresh materialized view ") and not concurrently {
-    out.push(Finding("refresh-not-concurrent", "REFRESH MATERIALIZED VIEW blocks every read of the view until it ends: use REFRESH MATERIALIZED VIEW CONCURRENTLY (the view needs a unique index)"))
+    out.push(Finding(RefreshNotConcurrent, "REFRESH MATERIALIZED VIEW blocks every read of the view until it ends: use REFRESH MATERIALIZED VIEW CONCURRENTLY (the view needs a unique index)"))
   }
 
   if s.starts_with(" vacuum full ") or s.starts_with(" cluster ") or s.starts_with(" optimize table ") {
-    out.push(Finding("table-rewrite", "this rewrites the whole table while blocking every read and write of it: run it by hand at a quiet hour, not in a deploy"))
+    out.push(Finding(TableRewrite, "this rewrites the whole table while blocking every read and write of it: run it by hand at a quiet hour, not in a deploy"))
   }
 
   if s.starts_with(" rename table ") {
-    out.push(Finding("rename", RENAME))
+    out.push(Finding(Rename, RENAME))
   }
 
   if s.starts_with(" alter table ") {
@@ -1328,43 +1358,43 @@ private fn action_findings(pg: Bool, a: String) -> List[Finding] {
   if a.starts_with(" add ") and not starts_with_any(a, [" add constraint ", " add index ", " add key ", " add unique ", " add primary ", " add foreign ", " add check ", " add fulltext ", " add spatial ", " add partition "]) {
     let filled = a.contains(" default ") or contains_any(a, [" generated ", " serial ", " bigserial ", " smallserial ", " auto_increment "])
     if a.contains(" not null ") and not filled {
-      out.push(Finding("not-null-without-default", "a NOT NULL column without a DEFAULT: PostgreSQL refuses it on a table with rows, SQLite always, and MySQL fills them with 0 or ''. Give it a default, or add it nullable, fill it, then make it NOT NULL"))
+      out.push(Finding(NotNullWithoutDefault, "a NOT NULL column without a DEFAULT: PostgreSQL refuses it on a table with rows, SQLite always, and MySQL fills them with 0 or ''. Give it a default, or add it nullable, fill it, then make it NOT NULL"))
     }
     if pg and a.contains(" default ") and contains_any(a, [" random ( ", " clock_timestamp ( ", " gen_random_uuid ( ", " uuid_generate_v1 ( ", " uuid_generate_v4 ( ", " timeofday ( ", " nextval ( "]) {
-      out.push(Finding("volatile-default", "a default that changes on every row (random, clock_timestamp, a uuid, nextval) rewrites the whole table while blocking it: add the column without it, then fill it in batches"))
+      out.push(Finding(VolatileDefault, "a default that changes on every row (random, clock_timestamp, a uuid, nextval) rewrites the whole table while blocking it: add the column without it, then fill it in batches"))
     }
     if pg and contains_any(a, [" unique ", " primary key "]) {
-      out.push(Finding("unique-constraint", UNIQUE))
+      out.push(Finding(UniqueConstraint, UNIQUE))
     }
     return out
   }
 
   if a.starts_with(" add ") and a.contains(" foreign key ") and not a.contains(" not valid ") {
-    out.push(Finding("foreign-key-validation", "adding a foreign key reads every row while it blocks writes to both tables: on PostgreSQL add it NOT VALID, then VALIDATE CONSTRAINT in a later migration"))
+    out.push(Finding(ForeignKeyValidation, "adding a foreign key reads every row while it blocks writes to both tables: on PostgreSQL add it NOT VALID, then VALIDATE CONSTRAINT in a later migration"))
   }
 
   if pg and a.starts_with(" add ") and a.contains(" check ") and not a.contains(" not valid ") {
-    out.push(Finding("check-validation", "adding a CHECK reads every row while it blocks writes: add it NOT VALID, then VALIDATE CONSTRAINT in a later migration"))
+    out.push(Finding(CheckValidation, "adding a CHECK reads every row while it blocks writes: add it NOT VALID, then VALIDATE CONSTRAINT in a later migration"))
   }
 
   if pg and a.starts_with(" add ") and contains_any(a, [" unique ", " primary key "]) and not a.contains(" using index ") {
-    out.push(Finding("unique-constraint", UNIQUE))
+    out.push(Finding(UniqueConstraint, UNIQUE))
   }
 
   if pg and a.starts_with(" alter ") and a.contains(" type ") or not pg and starts_with_any(a, [" modify ", " change "]) {
-    out.push(Finding("column-type-change", "changing a column's type rewrites the whole table while blocking it (making a varchar longer is the usual exception): add a new column, fill it, and switch over"))
+    out.push(Finding(ColumnTypeChange, "changing a column's type rewrites the whole table while blocking it (making a varchar longer is the usual exception): add a new column, fill it, and switch over"))
   }
 
   if pg and a.starts_with(" alter ") and a.contains(" set not null ") {
-    out.push(Finding("set-not-null", "SET NOT NULL reads every row while it blocks the table: first add CHECK (column IS NOT NULL) NOT VALID and validate it, and PostgreSQL 12+ then skips the read"))
+    out.push(Finding(SetNotNull, "SET NOT NULL reads every row while it blocks the table: first add CHECK (column IS NOT NULL) NOT VALID and validate it, and PostgreSQL 12+ then skips the read"))
   }
 
   if a.starts_with(" drop column ") {
-    out.push(Finding("drop-column", "the version of the program still running during the deploy may read this column: stop using it in the code first, deploy, then drop it"))
+    out.push(Finding(DropColumn, "the version of the program still running during the deploy may read this column: stop using it in the code first, deploy, then drop it"))
   }
 
   if a.starts_with(" rename ") and not starts_with_any(a, [" rename index ", " rename key ", " rename constraint "]) {
-    out.push(Finding("rename", RENAME))
+    out.push(Finding(Rename, RENAME))
   }
 
   out
@@ -1468,31 +1498,45 @@ private fn is_postgres(dialect: Dialect) -> Bool {
 
 // ================================================================ the migrator
 
+// Which way a migration ran.
+enum Direction {
+  Up = "up"
+  Down = "down"
+  // What `fresh` empties.
+  Drop = "drop"
+}
+
 // One migration run (or, with `pretend`, shown) one way.
 type Done {
   version: Int
   name: String
   label: String
-
-  // "up" or "down"; "drop" for what `fresh` empties.
-  direction: String
+  direction: Direction
 
   ms: Int
   statements: List[String]
 }
 
-// Where one migration stands, for `status`.
+// Where a migration stands.
+enum State {
+  Applied = "applied"
+  Pending = "pending"
+  // Pending, and older than the newest applied one.
+  OutOfOrder = "out of order"
+  // Applied, and its file was edited since.
+  Changed = "changed"
+  // Applied, and its file is no longer there.
+  Gone = "gone"
+  // Applied, and its file was pruned: the schema dump holds it.
+  Squashed = "squashed"
+}
+
+// One migration, for `status`.
 type Status {
   version: Int
   name: String
   label: String
-
-  /*
-    "applied", "pending", "out of order" (pending, and older than the
-    newest applied one), "changed" (applied, and its file was edited
-    since), or "gone" (applied, and its file is no longer there).
-  */
-  state: String
+  state: State
 
   // The batch it was applied in (0 when it wasn't), and when, as
   // "2026-12-20T14:30:00Z" ("" when it wasn't).
@@ -1501,7 +1545,7 @@ type Status {
 }
 
 // A row of the migrations table.
-type Applied {
+type Recorded {
   version: Int
   name: String
   batch: Int
@@ -1746,11 +1790,11 @@ type Migrator {
     for m in self.migrations {
       match find_applied(applied, m.version) {
         some(a) -> {
-          let state = if is_changed(m, a) { "changed" } else { "applied" }
+          let state = if is_changed(m, a) { Changed } else { Applied }
           out.push(Status(m.version, m.name, m.label, state, a.batch, a.applied_at))
         }
         none -> {
-          let state = if m.version < newest { "out of order" } else { "pending" }
+          let state = if m.version < newest { OutOfOrder } else { Pending }
           out.push(Status(m.version, m.name, m.label, state, 0, ""))
         }
       }
@@ -1759,7 +1803,7 @@ type Migrator {
     let squashed = if self.has_schema() { dumped_record(fs.read(self.schema)) } else { [] }
     for a in applied {
       if not has_migration(self.migrations, a.version) {
-        let state = if in_record(squashed, a.version) { "squashed" } else { "gone" }
+        let state = if in_record(squashed, a.version) { Squashed } else { Gone }
         out.push(Status(a.version, a.name, "{a.version}_{a.name}", state, a.batch, a.applied_at))
       }
     }
@@ -1832,7 +1876,7 @@ type Migrator {
     db.run("commit")
 
     var lines = [
-      "-- The schema of this {d.name()} database, made by migrate's dump on",
+      "-- The schema of this {d} database, made by migrate's dump on",
       "-- {time.now().utc().iso()}. A new database loads it, then runs only the",
       "-- migrations that came after (with_schema; migrate.cli uses schema.sql",
       "-- in the migrations' folder).",
@@ -1862,7 +1906,7 @@ type Migrator {
 
   // The record to start from: the dump's, loaded (or shown, when
   // pretending) when the record is empty and there is a dump.
-  private fn from_schema(self, db: Db) -> List[Applied]! {
+  private fn from_schema(self, db: Db) -> List[Recorded]! {
     let text = fs.read(self.schema)
     let m = read_text(0, "schema", text, self.schema)
     let record = dumped_record(text)
@@ -1901,7 +1945,7 @@ type Migrator {
     self.read_applied(db)
   }
 
-  private fn load(self, db: Db, statements: List[String], record: List[Applied]) -> ! {
+  private fn load(self, db: Db, statements: List[String], record: List[Recorded]) -> ! {
     let d = db.dialect()
 
     for i in 0..statements.len() {
@@ -1976,7 +2020,7 @@ type Migrator {
 
   // What's applied: the record; without recording, nothing (to go up) or
   // everything (to go down).
-  private fn known(self, db: Db, command: String) -> List[Applied]! {
+  private fn known(self, db: Db, command: String) -> List[Recorded]! {
     if not self.unrecorded {
       let applied = if self.pretending { self.read_if_there(db)? } else { self.read_applied(db)? }
       if applied.len() == 0 and self.has_schema() {
@@ -1985,10 +2029,10 @@ type Migrator {
       return applied
     }
 
-    var out: List[Applied] = []
+    var out: List[Recorded] = []
     if has_text(["down", "down-to", "redo"], command) {
       for m in self.migrations {
-        out.push(Applied(m.version, m.name, 1, m.checksum, ""))
+        out.push(Recorded(m.version, m.name, 1, m.checksum, ""))
       }
     }
     out
@@ -2037,7 +2081,7 @@ type Migrator {
 
   // The actions, one after the other, keeping the list of applied
   // migrations up to date as they go (so pretending plans the same way).
-  private fn carry_out(self, db: Db, steps: List[Action], applied: List[Applied]) -> List[Done]! {
+  private fn carry_out(self, db: Db, steps: List[Action], applied: List[Recorded]) -> List[Done]! {
     var known = applied
     var done: List[Done] = []
 
@@ -2060,7 +2104,7 @@ type Migrator {
 
           for move in self.plan(action, known, db.dialect()) {
             done.push(self.step(db, move, batch))
-            known = if move.up { with_applied(known, Applied(move.migration.version, move.migration.name, batch, move.migration.checksum, "")) } else { without_applied(known, move.migration.version) }
+            known = if move.up { with_applied(known, Recorded(move.migration.version, move.migration.name, batch, move.migration.checksum, "")) } else { without_applied(known, move.migration.version) }
           }
         }
       }
@@ -2071,7 +2115,7 @@ type Migrator {
 
   // Which migrations an action runs, and which way, checked before any of
   // them runs: a rollback that would stop halfway never starts.
-  private fn plan(self, action: Action, known: List[Applied], dialect: Dialect) -> List[Move]! {
+  private fn plan(self, action: Action, known: List[Recorded], dialect: Dialect) -> List[Move]! {
     var moves: List[Move] = []
 
     match action {
@@ -2122,7 +2166,7 @@ type Migrator {
   // The migrations not applied yet, up to `to` (0: all), refusing to go on
   // when an applied one was edited or a pending one is older than the
   // newest applied, unless allowed.
-  private fn pending(self, known: List[Applied], to: Int) -> List[Migration]! {
+  private fn pending(self, known: List[Recorded], to: Int) -> List[Migration]! {
     var changed: List[String] = []
     var late: List[String] = []
     var out: List[Migration] = []
@@ -2184,7 +2228,7 @@ type Migrator {
   }
 
   // The migration of an applied row, if it can be rolled back.
-  private fn reversible(self, a: Applied) -> Migration! {
+  private fn reversible(self, a: Recorded) -> Migration! {
     for m in self.migrations {
       if m.version == a.version {
         if not m.reversible {
@@ -2216,7 +2260,7 @@ type Migrator {
   */
   private fn step(self, db: Db, move: Move, batch: Int) -> Done! {
     let m = move.migration
-    let direction = if move.up { "up" } else { "down" }
+    let direction = if move.up { Up } else { Down }
     let statements = m.expanded(move.up)?
 
     if self.pretending {
@@ -2263,7 +2307,7 @@ type Migrator {
 
   private fn change(self, db: Db, move: Move, statements: List[String], batch: Int) -> ! {
     let m = move.migration
-    let direction = if move.up { "up" } else { "down" }
+    let direction = if move.up { Up } else { Down }
 
     match m.body {
       Sql(_, _) -> {
@@ -2320,33 +2364,33 @@ type Migrator {
       }
     }
 
-    Done(0, "fresh", "fresh", "drop", 0, statements)
+    Done(0, "fresh", "fresh", Drop, 0, statements)
   }
 
-  private fn read_if_there(self, db: Db) -> List[Applied]! {
+  private fn read_if_there(self, db: Db) -> List[Recorded]! {
     if db.value(db.dialect().table_exists(), [self.table]) == "0" {
       return []
     }
     self.read_applied(db)
   }
 
-  private fn read_exact(self, db: Db) -> List[Applied]! {
+  private fn read_exact(self, db: Db) -> List[Recorded]! {
     if db.value(db.dialect().table_exists(), [self.table]) == "0" {
       return []
     }
     self.rows_of(db, db.dialect().applied_exact(self.table))
   }
 
-  private fn read_applied(self, db: Db) -> List[Applied]! {
+  private fn read_applied(self, db: Db) -> List[Recorded]! {
     self.rows_of(db, db.dialect().applied(self.table))
   }
 
   @sql(sql)
-  private fn rows_of(self, db: Db, sql: String) -> List[Applied]! {
-    var out: List[Applied] = []
+  private fn rows_of(self, db: Db, sql: String) -> List[Recorded]! {
+    var out: List[Recorded] = []
 
     for row in db.rows(sql, []) {
-      out.push(Applied((row[0] ?? "").to_int() ?? 0, row[1] ?? "", (row[2] ?? "").to_int() ?? 0, row[3] ?? "", row[4] ?? ""))
+      out.push(Recorded((row[0] ?? "").to_int() ?? 0, row[1] ?? "", (row[2] ?? "").to_int() ?? 0, row[3] ?? "", row[4] ?? ""))
     }
 
     out
@@ -2361,7 +2405,7 @@ fn new(db: Db, migrations: List[Migration]) -> Migrator! {
 }
 
 // What pretend prints for one migration.
-private fn shown(m: Migration, direction: String, statements: List[String]) -> String {
+private fn shown(m: Migration, direction: Direction, statements: List[String]) -> String {
   match m.body {
     Sql(_, _) -> {
       if statements.len() == 0 {
@@ -2375,12 +2419,12 @@ private fn shown(m: Migration, direction: String, statements: List[String]) -> S
 
 // A statement's failure, saying which migration and statement it was,
 // with the database's kind and fields kept.
-private fn failed_at(e: Error, m: Migration, direction: String, n: Int, statements: List[String], dialect: Dialect) -> Error {
+private fn failed_at(e: Error, m: Migration, direction: Direction, n: Int, statements: List[String], dialect: Dialect) -> Error {
   var out = e
   var note = ""
 
   if n > 1 and (not m.transaction or not dialect.transactional_ddl()) {
-    note = if m.transaction { " (statements 1 to {n - 1} stay done: {dialect.name()} commits each schema change at once)" } else { " (statements 1 to {n - 1} stay done: it runs without a transaction)" }
+    note = if m.transaction { " (statements 1 to {n - 1} stay done: {dialect} commits each schema change at once)" } else { " (statements 1 to {n - 1} stay done: it runs without a transaction)" }
   }
 
   out.message = "migrate: {m.label} ({direction}) failed at statement {n} of {statements.len()}: {e.message}{note}"
@@ -2389,7 +2433,7 @@ private fn failed_at(e: Error, m: Migration, direction: String, n: Int, statemen
   out
 }
 
-private fn is_changed(m: Migration, a: Applied) -> Bool {
+private fn is_changed(m: Migration, a: Recorded) -> Bool {
   m.checksum != "" and a.checksum != "" and m.checksum != a.checksum
 }
 
@@ -2398,7 +2442,7 @@ private fn is_production(name: String) -> Bool {
   n == "production" or n == "prod"
 }
 
-private fn newest_version(applied: List[Applied]) -> Int {
+private fn newest_version(applied: List[Recorded]) -> Int {
   var newest = 0
   for a in applied {
     if a.version > newest {
@@ -2408,7 +2452,7 @@ private fn newest_version(applied: List[Applied]) -> Int {
   newest
 }
 
-private fn last_batch(applied: List[Applied]) -> Int {
+private fn last_batch(applied: List[Recorded]) -> Int {
   var last = 0
   for a in applied {
     if a.batch > last {
@@ -2418,7 +2462,7 @@ private fn last_batch(applied: List[Applied]) -> Int {
   last
 }
 
-private fn find_applied(applied: List[Applied], version: Int) -> Applied? {
+private fn find_applied(applied: List[Recorded], version: Int) -> Recorded? {
   for a in applied {
     if a.version == version {
       return a
@@ -2427,7 +2471,7 @@ private fn find_applied(applied: List[Applied], version: Int) -> Applied? {
   none
 }
 
-private fn has_applied(applied: List[Applied], version: Int) -> Bool {
+private fn has_applied(applied: List[Recorded], version: Int) -> Bool {
   match find_applied(applied, version) {
     some(_) -> true
     none -> false
@@ -2444,8 +2488,8 @@ private fn has_migration(migrations: List[Migration], version: Int) -> Bool {
 }
 
 // The applied list with one more, kept in version order.
-private fn with_applied(applied: List[Applied], one: Applied) -> List[Applied] {
-  var out: List[Applied] = []
+private fn with_applied(applied: List[Recorded], one: Recorded) -> List[Recorded] {
+  var out: List[Recorded] = []
   var placed = false
 
   for a in applied {
@@ -2462,8 +2506,8 @@ private fn with_applied(applied: List[Applied], one: Applied) -> List[Applied] {
   out
 }
 
-private fn without_applied(applied: List[Applied], version: Int) -> List[Applied] {
-  var out: List[Applied] = []
+private fn without_applied(applied: List[Recorded], version: Int) -> List[Recorded] {
+  var out: List[Recorded] = []
   for a in applied {
     if a.version != version {
       out.push(a)
@@ -2474,8 +2518,8 @@ private fn without_applied(applied: List[Applied], version: Int) -> List[Applied
 
 // Newest batch first, and newest version first inside a batch: the order
 // Laravel rolls back in.
-private fn newest_first(applied: List[Applied]) -> List[Applied] {
-  var out: List[Applied] = []
+private fn newest_first(applied: List[Recorded]) -> List[Recorded] {
+  var out: List[Recorded] = []
 
   for a in applied {
     var i = 0
@@ -2483,7 +2527,7 @@ private fn newest_first(applied: List[Applied]) -> List[Applied] {
       i += 1
     }
 
-    var next: List[Applied] = []
+    var next: List[Recorded] = []
     for j in 0..i {
       next.push(out[j])
     }
@@ -2546,13 +2590,13 @@ private fn sort_statuses(list: List[Status]) -> List[Status] {
 
 // One `-- applied:` line of a dump: version, batch, checksum, applied at
 // (- for none), name.
-private fn applied_line(a: Applied) -> String {
+private fn applied_line(a: Recorded) -> String {
   let sum = if a.checksum == "" { "-" } else { a.checksum }
   let at = if a.applied_at == "" { "-" } else { a.applied_at }
   "-- applied: {a.version} {a.batch} {sum} {at} {a.name}"
 }
 
-private fn in_record(record: List[Applied], version: Int) -> Bool {
+private fn in_record(record: List[Recorded], version: Int) -> Bool {
   match find_applied(record, version) {
     some(_) -> true
     none -> false
@@ -2560,8 +2604,8 @@ private fn in_record(record: List[Applied], version: Int) -> Bool {
 }
 
 // The record kept in a dump's `-- applied:` lines.
-private fn dumped_record(text: String) -> List[Applied] {
-  var out: List[Applied] = []
+private fn dumped_record(text: String) -> List[Recorded] {
+  var out: List[Recorded] = []
 
   for line in text.replace("\r\n", "\n").split("\n") {
     if not line.starts_with("-- applied: ") {
@@ -2577,7 +2621,7 @@ private fn dumped_record(text: String) -> List[Applied] {
     }
     let sum = if words[2] == "-" { "" } else { words[2] }
     let at = if words[3] == "-" { "" } else { words[3] }
-    out.push(Applied(words[0].to_int() ?? 0, name_words.join(" "), words[1].to_int() ?? 0, sum, at))
+    out.push(Recorded(words[0].to_int() ?? 0, name_words.join(" "), words[1].to_int() ?? 0, sum, at))
   }
 
   out
@@ -3589,7 +3633,7 @@ fn status_table(statuses: List[Status]) -> String {
   for s in statuses {
     let at = s.applied_at ?: "-"
     let batch = if s.batch > 0 { "{s.batch}" } else { "-" }
-    lines.push("{pad(at, 22)}{pad(batch, 7)}{pad(s.state, 14)}{s.label}")
+    lines.push("{pad(at, 22)}{pad(batch, 7)}{pad(s.state.text(), 14)}{s.label}")
   }
 
   if statuses.len() == 0 {

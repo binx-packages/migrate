@@ -278,7 +278,7 @@ fn test_fresh_drops_everything_then_migrates() -> ! {
 
     // Pretending drops nothing.
     let shown = migrate.new(db, cities())?.environment("").pretend().fresh()
-    assert_eq(shown[0].direction, "drop")
+    assert_eq(shown[0].direction, migrate.Drop)
     assert(shown[0].statements.len() >= 4, "{shown[0].statements.len()}")
     assert_eq(number(db, "select count(*) from stray"), 0)
 
@@ -846,9 +846,9 @@ fn test_dump_and_load() -> ! {
     assert(text.contains("-- applied: 1 1 "), text)
     assert(text.contains("-- applied: 2 1 "), text)
     fs.make_dir(".test-dbs") catch ignored {}
-    fs.write(".test-dbs/{one.dialect().name()}.sql", text)
+    fs.write(".test-dbs/{one.dialect()}.sql", text)
 
-    let loaded = migrate.new(two, rich(two))?.quiet().with_schema(".test-dbs/{one.dialect().name()}.sql")
+    let loaded = migrate.new(two, rich(two))?.quiet().with_schema(".test-dbs/{one.dialect()}.sql")
     assert_eq(loaded.up().len(), 0)
     assert_eq(states(loaded), "1:applied:1 2:applied:1")
     assert_eq(after_header(loaded.dump()), after_header(text))
