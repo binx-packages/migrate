@@ -7,8 +7,8 @@ import migrate
 import mysql
 import postgres
 
-let PG = "postgres://postgres:secret@127.0.0.1:57432/shop?sslmode=disable"
-let MY = "mysql://root:secret@127.0.0.1:57406/shop?ssl_mode=disable&allow_public_key_retrieval=yes"
+let PG = "postgres://postgres:secret@127.0.0.1:28432/shop?sslmode=disable"
+let MY = "mysql://root:secret@127.0.0.1:28406/shop?ssl_mode=disable&allow_public_key_retrieval=yes"
 
 // ------------------------------------------------------------ helpers
 
@@ -26,7 +26,7 @@ fn places(name: String) -> List[String]! {
 
   [
     "{PG}&search_path={name}",
-    "mysql://root:secret@127.0.0.1:57406/{name}?ssl_mode=disable&allow_public_key_retrieval=yes",
+    "mysql://root:secret@127.0.0.1:28406/{name}?ssl_mode=disable&allow_public_key_retrieval=yes",
   ]
 }
 

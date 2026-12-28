@@ -7,7 +7,7 @@
 # version with ./test.sh --all (each PostgreSQL and each MySQL or MariaDB at
 # least once, paired up).
 #
-# PostgreSQL listens on 127.0.0.1:57432 and MySQL on 127.0.0.1:57406. Their
+# PostgreSQL listens on 127.0.0.1:28432 and MySQL on 127.0.0.1:28406. Their
 # data lives in memory (tmpfs): nothing is written to the disk, and nothing
 # is left behind.
 set -eu
@@ -31,10 +31,10 @@ my=binx-migrate-mysql
 docker rm -fv "$pg" "$my" >/dev/null 2>&1 || true
 trap 'docker rm -fv "$pg" "$my" >/dev/null 2>&1; rm -rf .test-dbs' EXIT
 
-docker run -d --name "$pg" -p 127.0.0.1:57432:5432 --tmpfs /var/lib/postgresql \
+docker run -d --name "$pg" -p 127.0.0.1:28432:5432 --tmpfs /var/lib/postgresql \
   -e POSTGRES_PASSWORD=secret -e POSTGRES_DB=shop "postgres:$pg_version-alpine" >/dev/null
 
-docker run -d --name "$my" -p 127.0.0.1:57406:3306 --tmpfs /var/lib/mysql \
+docker run -d --name "$my" -p 127.0.0.1:28406:3306 --tmpfs /var/lib/mysql \
   -e MYSQL_ROOT_PASSWORD=secret -e MARIADB_ROOT_PASSWORD=secret \
   -e MYSQL_DATABASE=shop -e MARIADB_DATABASE=shop "$image" >/dev/null
 
@@ -74,8 +74,8 @@ fi
 # The examples run too, against both servers: the tour, then the command
 # a project keeps beside its migrations.
 if [ "$#" -eq 0 ]; then
-  for url in "postgres://postgres:secret@127.0.0.1:57432/shop?sslmode=disable" \
-             "mysql://root:secret@127.0.0.1:57406/shop?ssl_mode=disable&allow_public_key_retrieval=yes"; do
+  for url in "postgres://postgres:secret@127.0.0.1:28432/shop?sslmode=disable" \
+             "mysql://root:secret@127.0.0.1:28406/shop?ssl_mode=disable&allow_public_key_retrieval=yes"; do
     echo "examples/cities.bx (${url%%:*})"
     out=$(cd examples && DATABASE_URL="$url" binx run cities.bx)
     echo "$out" | sed 's/^/  /'
