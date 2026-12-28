@@ -1432,14 +1432,16 @@ private fn index_table(words: List[String]) -> String {
 }
 
 // Whether the lock was taken now. On SQLite, the write lock held by
-// another program (Conflict, once busy_timeout has passed) means not yet.
+// another program (once busy_timeout has passed) means not yet.
 private fn took_lock(db: Db, d: Dialect, table: String) -> Bool! {
   match d {
     SQLite -> match db.run(d.try_lock()) {
       ok(_) -> true
-      err(e) -> match e.kind {
-        Conflict -> false
-        _ -> return e
+      err(e) -> {
+        if not is_locked(e) {
+          return e
+        }
+        false
       }
     }
     _ -> {
@@ -1447,6 +1449,13 @@ private fn took_lock(db: Db, d: Dialect, table: String) -> Bool! {
       got == "t" or got == "1"
     }
   }
+}
+
+// SQLite's "database is locked": its code is 5, alone or in the low bits of a
+// longer one. The code and not the failure's kind, which BinX changed once.
+private fn is_locked(e: Error) -> Bool {
+  let code = (e.fields["code"] ?? "").to_int() ?? 0
+  code & 255 == 5
 }
 
 private fn is_postgres(dialect: Dialect) -> Bool {

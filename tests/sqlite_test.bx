@@ -180,6 +180,22 @@ fn test_another_program_holding_the_lock() -> ! {
   db.close()
 }
 
+fn locked(r: !) -> Bool {
+  match r {
+    ok -> false
+    err(e) -> migrate.is_locked(e)
+  }
+}
+
+// BinX calls a locked database Unavailable, and called it Conflict before: the
+// migrator reads SQLite's code, so it waits with both.
+fn test_a_locked_database_is_known_by_its_code() {
+  assert_eq(locked(Unavailable("locked", {"code": "5"})), true)
+  assert_eq(locked(Conflict("locked", {"code": "517"})), true)
+  assert_eq(locked(Conflict("a duplicate", {"code": "2067"})), false)
+  assert_eq(locked(Unavailable("no connection")), false)
+}
+
 fn test_two_programs_at_once_run_each_migration_once() -> ! {
   let path = fresh_file("twice")
   let results: Channel[Int!] = channel()
