@@ -7,9 +7,9 @@
       "sha256": "8a360843549cd769303e5c32648453499fad6f60333192e5dc852e875e61030c"
     },
     "github.com/binx-packages/postgres": {
-      "version": "v0.2.0",
-      "commit": "4711463bcbc5af92e4c6c4d0c2bf50d5f947810b",
-      "sha256": "823175bbd530fccc82450a92695fbb8c60919a93e30f25d7d17dc6b5a62a27e7"
+      "version": "v0.3.0",
+      "commit": "cb17cb8a01ad11a6ae609be0090baf83b52c8748",
+      "sha256": "5638d5ff7c87ea8d0cec5839a6cffbc35b2ee616402a5b33fe9f612c4c753b98"
     }
   }
 }
