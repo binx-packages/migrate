@@ -399,7 +399,7 @@ The database already has the old version of the change, so editing the file chan
 |---|---|
 | `migrate.create(dir, name) -> String!` | Makes `dir/<time>_<name>.sql` (the folder too, if needed), the time now in UTC: `20261220143000_add_region.sql`. Gives its path. The name is cleaned up: `"Add region"` becomes `add_region`. |
 | `migrate.create_sequential(dir, name) -> String!` | The same, numbered after the newest numbered migration, with as many digits (at least 4): `0004_add_region.sql`. |
-| `migrate.fix(dir) -> List[String]!` | Renumbers the migrations named by a time to follow the numbered ones, oldest first, and gives each renaming as `"old -> new"`. |
+| `migrate.fix(dir) -> List[String]!` | Renumbers the migrations named by a time to follow the numbered ones, oldest first, and gives each renaming as `"old -> new"`. The files get new names and are never written again, so a full disk does them no harm. |
 
 A new file holds the two sections, empty:
 

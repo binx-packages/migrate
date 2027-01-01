@@ -663,7 +663,9 @@ private fn version_of(stem: String) -> Int {
   `StatementEnd`, `NO TRANSACTION`, `ENVSUB ON`, `ENVSUB OFF`) are read
   the same way, so goose's files work as they are.
 */
-private fn read_text(version: Int, name: String, text: String, path: String) -> Migration! {
+private fn read_text(version: Int, name: String, given: String, path: String) -> Migration! {
+  // (Windows' Notepad begins a file with a mark.)
+  let text = given.starts_with("\u{feff}") ? given.slice(3, given.len()) : given
   let place = if path == "" { "migration {version}_{name}" } else { "\"{path}\"" }
   let lines = text.replace("\r\n", "\n").split("\n")
 
@@ -3259,8 +3261,9 @@ fn fix(dir: String) -> List[String]! {
     if is_timestamp(m.version) {
       next += 1
       let file = "{padded(next, numbers[1])}_{m.name}.sql"
-      fs.write("{dir}/{file}", fs.read(m.path))
-      fs.remove(m.path)
+      // (A new name, not a copy: on a full disk half a file would stay, and the folder
+      // couldn't be read any more.)
+      fs.rename(m.path, "{dir}/{file}")
       out.push("{m.label}.sql -> {file}")
     }
   }

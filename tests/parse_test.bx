@@ -417,3 +417,27 @@ fn test_fix_renumbers_the_timestamps() -> ! {
 
   fs.remove_all(dir)
 }
+
+// Windows' Notepad begins a file with a mark: the first line is read all the same.
+fn test_a_file_that_begins_with_a_mark() -> ! {
+  let text = "-- migrate: up\ncreate table cities (name text);\n"
+  let marked = migrate.inline(1, "cities", "\u{feff}" + text)?
+  let plain = migrate.inline(1, "cities", text)?
+  assert_eq(marked.checksum, plain.checksum)
+  assert_eq(marked.label, plain.label)
+}
+
+// `fix` gives the files new names, and doesn't write them again: on a full disk half a file
+// stayed beside the whole one. The same file has the same number on its disk.
+fn test_fix_never_writes_a_file_again() -> ! {
+  let dir = fs.temp_dir()
+  let old = "{dir}/20270101101010_cities.sql"
+  fs.write(old, "-- migrate: up\ncreate table cities (name text);\n")
+  fs.set_permissions(old, "640")
+  let before = fs.info(old)
+  migrate.fix(dir)
+  assert_eq(fs.list(dir), ["0001_cities.sql"])
+  let now = fs.info("{dir}/0001_cities.sql")
+  assert_eq(now.number, before.number)
+  assert_eq(now.permissions(), before.permissions())
+}
