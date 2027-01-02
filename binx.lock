@@ -2,13 +2,13 @@
   "comment": "Written by binx: the exact version of every package. Commit it.",
   "packages": {
     "github.com/binx-packages/mysql": {
-      "version": "v0.2.0",
-      "commit": "02b4faf9a0def629bd595cca6cfd663795d57e1b",
-      "sha256": "8a360843549cd769303e5c32648453499fad6f60333192e5dc852e875e61030c"
+      "version": "v0.3.0",
+      "commit": "45630244a3d36d470300f66729632abe65a329ab",
+      "sha256": "20e0cf2f79240c7611f20227da487319225d4e671b5002fa9cb283d33340e741"
     },
     "github.com/binx-packages/postgres": {
-      "version": "v0.3.0",
-      "commit": "cb17cb8a01ad11a6ae609be0090baf83b52c8748",
+      "version": "v0.4.0",
+      "commit": "39b64755f1cbeba367456d9b95dad8943f9591e4",
       "sha256": "5638d5ff7c87ea8d0cec5839a6cffbc35b2ee616402a5b33fe9f612c4c753b98"
     }
   }
